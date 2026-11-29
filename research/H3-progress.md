@@ -1,89 +1,133 @@
 # H3 progress: stock Cobalt8 2.1 firmware emulation
 
-First pass against [the H3/H4 plan](../docs/CLAUDE_EMULATOR_PLAN.md), 2026-11-28. Inputs: the owner's three 2.1 update files, matching the pinned SHA-256 values in [cobalt8-2.1-startup.json](cobalt8-2.1-startup.json). No firmware bytes are in this repository.
+Against [the H3/H4 plan](../docs/CLAUDE_EMULATOR_PLAN.md). Inputs: the owner's three 2.1 update files, matching the pinned SHA-256 values in [cobalt8-2.1-startup.json](cobalt8-2.1-startup.json). No firmware bytes, decoded images or rendered screens are in this repository.
 
 ## Gates
 
 | Gate | Status |
 |---|---|
-| H3.0 reproduce and pin inputs | **Done.** `python -m emulator verify stock` checks hashes and reproduces the six pinned traces; `run` writes a JSON report (stop reason, PC, instruction count, registers, flags, MMIO ledger, SRAM write ranges, models) to ignored `cobalt_work/`, after verifying the input hash, and confirms the input file is unchanged. |
-| H3.1 reference CPU engine and differential startup | **Done for startup.** Unicorn 2.1.4 runs the original reset path of all three images to the observed flash-controller access. The differential against the pinned interpreter matches on stop PC, stop reason, instruction count, all core registers, N/Z/C/V and every SRAM byte, for all six traces (see below). |
-| H3.2 panel startup peripheral modelling | **In progress.** Clock, flash controller, watchdog, GPIO, MPU, caches, SysTick and interrupt-priority storage are modelled from datasheets and the traces. The panel now stops at UART1 initialisation; master and slaves at the bus-matrix SDRAM enable. |
-| H3.3 stock OLED output | Not started. |
-| H3.4 onwards | Not started. |
+| H3.0 reproduce and pin inputs | **Done.** `python -m emulator verify stock`; `run`/`status`/`display` write reports to ignored `cobalt_work/` after checking input hashes, and confirm the inputs are unchanged. |
+| H3.1 reference CPU engine, differential startup | **Done.** Unicorn 2.1.4 matches the pinned interpreter on all six startup traces: stop PC, reason, instruction count (normalised for condition-failed IT instructions), registers, flags and every SRAM byte. |
+| H3.2 panel startup peripherals | **Done for start-up.** Clocks, flash controller and user signature, watchdog, GPIO, MPU, caches, SysTick, NVIC and **exception entry/return**, UARTs, ADC, PWM, timer/counters and SPI are modelled. The panel runs its main loop with interrupts. |
+| H3.3 stock OLED output | **Reached.** The original panel firmware initialises the display and draws its own screens; the emulator decodes them from the SPI traffic the firmware generates. See below. |
+| H3.4 input and navigation | Not started; GPIO/ADC input paths are identified (below). |
+| H3.5 master and slaves | Start-up through clocks, SDRAM, timers, I2C, QSPI; all three now wait on the XDMAC DMA controller. No inter-processor link yet. |
+| H3.6 audio | Not started. |
 
-## Commands and results
+## Headline: the panel draws its own screens
+
+`python -m emulator display stock` runs the original panel image, decodes the bytes it sends to the display, and writes each distinct frame as a PNG in `cobalt_work/`.
+
+- **Erased user signature (default):** the panel shows **"ERROR: / Incorrect Firmware / Please contact support"** (551 lit pixels) and sends nothing to the master. This is the product gate the all8 project describes: the panel checks the factory user signature and refuses to start without a valid product byte.
+- **Synthetic Cobalt8M signature** (`research/fixtures/synthetic-cobalt8m-signature.json`: only byte 0x0C = 0x19 "Cobalt" and byte 0x04 = 0x02 "8M" set, everything else erased; field meanings from all8's public notes): the gate passes. The panel sends **`03 04 F0 01 01 00` to the master on UART1** (its start-up handshake), waits, and then shows **"BOOT ERROR! / Please reboot..."** (337 lit pixels). That is the correct behaviour of a panel with no master attached. The next step is the inter-processor link.
+
+Both screens are produced entirely by stock code: the firmware's font and layout, its SPI driver and DMA, its display initialisation. The emulator only decodes the controller protocol. Both are regression tests (pixel hashes; the second runs with `COBALITE_STOCK_TESTS=full`).
+
+### Display hardware, as the firmware drives it
+
+- SPI chip select 0 (panel SPI at 0x40088000, with PDC DMA).
+- **PD31 = data/command**: 3-byte page-address commands with it low, 128-byte pixel rows with it high.
+- **PD0 = display reset** (inferred): one frame is sent while it is low, then it rises.
+- Initialisation `AE D5 A0 40 20 02 A1 C8 DA 12 81 6F D9 D3 DB 20 2E A4 A6 AF 81 FF`: the SSD1306 command set, page addressing, segment remap and reversed COM scan (the panel is mounted rotated 180°), contrast set to 0x6F then 0xFF. There is no charge-pump command (8D), consistent with an **SSD1309-class 128×64** controller on an external supply. The exact part is not identified.
+
+## Commands
 
     python -m pip install -r emulator/requirements.txt       # unicorn==2.1.4
     python -m emulator verify stock
-    python -m emulator status stock
-    python -m emulator run stock --role panel --limit 5000000
-    python -m unittest discover -s emulator/tests -t .       # also part of npm test
+    python -m emulator status stock                          # strict board: stop at unknown inputs
+    python -m emulator status stock --board assumed          # labelled assumptions for inputs
+    python -m emulator display stock [--signature research/fixtures/synthetic-cobalt8m-signature.json]
+    python -m emulator run stock --role master --board assumed --limit 20000000
+    python -m unittest discover -s emulator/tests -t .       # 42 tests; COBALITE_STOCK_TESTS=full adds slower ones
 
-`verify` (2026-11-28):
+## Where each processor stops (20 M instruction budget)
 
-| Role | Mode | Unicorn instructions | Reference | Stop PC | Reason |
-|---|---|---:|---:|---|---|
-| panel | strict | 45371 | 45371 | 0x415238 | unmodeled write at 0xe000ed08 (VTOR) |
-| panel | scb | 45467 | 45469 − 2 | 0x4153be | unmodeled write at 0x400e0a00 (EEFC_FMR) |
-| master | strict | 236637 | 236637 | 0x410346 | VTOR |
-| master | scb | 236714 | 236716 − 2 | 0x4104ae | 0x400e0c00 (EEFC_FMR) |
-| slave | strict | 42966 | 42966 | 0x41021c | VTOR |
-| slave | scb | 43042 | 43044 − 2 | 0x41035a | 0x400e0c00 (EEFC_FMR) |
+Strict board ([cobalt8-2.1-h3-stops.json](cobalt8-2.1-h3-stops.json)): every stop is an input whose level depends on the circuit board.
 
-The only count difference is a counting convention: Unicorn's code hook does not fire for condition-failed instructions inside an IT block (they execute as NOPs), while the interpreter steps them. Each SCB run passes two such instructions, e.g. the panel's `movne r4, #0` at 0x439e20 and `movls.w r2, #0x4000400` at 0x4153ba. The differential subtracts the interpreter's count of them and then requires an exact match.
+| Role | Instructions | Stop |
+|---|---:|---|
+| panel | 48,969 | PIOB input read |
+| master | 16,324,187 | PIOA input read |
+| slave | 15,222,209 | PIOC input read (PC11: slave index strap) |
 
-`status` with all current models (recorded in [cobalt8-2.1-h3-stops.json](cobalt8-2.1-h3-stops.json), checked by the tests):
+Assumed board ([cobalt8-2.1-h3-stops-assumed.json](cobalt8-2.1-h3-stops-assumed.json)):
 
-| Role | Instructions | Stop PC | Next unmodelled access |
-|---|---:|---|---|
-| panel | 47,607 | 0x415004 | write 0x40060600 = 0xAC: UART1 UART_CR (reset/disable receiver and transmitter) |
-| master | 244,327 | 0x410af8 | write 0x40088124 = 0x10: MATRIX CCFG_SMCNFCS, SDRAMEN |
-| slave | 49,889 | 0x410e88 | write 0x40088124 = 0x10: same |
+| Role | Instructions | Stop |
+|---|---:|---|
+| panel | 20,000,000 | instruction limit (main loop running) |
+| master | 16,476,078 | XDMAC channel 2 interrupt status read (0x400780DC) |
+| slave A / B | 15,742,377 | XDMAC channel 0 interrupt status read (0x4007805C) |
 
-## Register ledger (summary)
+## Board profiles
 
-Full per-access detail is in each `cobalt_work/<role>-h3.json` report (`mmio_first_accesses`, `mmio_summary`). Confidence: **D** = datasheet semantics confirmed by the trace's own access pattern; **T** = inferred from the trace only.
+The circuit board is not documented, so input levels are board knowledge. `strict` (default) stops on any input it cannot know. `assumed` applies a short list of labelled assumptions, counted per use and listed per pin in reports (`board.pins_assumed`):
 
-| Block | Roles | Observed | Model behaviour | Conf. |
-|---|---|---|---|---|
-| SCB VTOR 0xE000ED08 | all | write 0x00410000 | storage; exception entry does not use it yet | D |
-| SCB CPACR 0xE000ED88 | panel | read 0, write 0x00F00000 (FPU on) | storage only; Unicorn's FPU state is separate | D |
-| EEFC_FMR | all | panel 0x04000500 then 0x04000600/0x04010600; M7 0x04000600 | storage | D |
-| EEFC_FCR/FSR, flash window 0x400000 | panel | STUS (0x14) → poll FRDY low → read 128 words → SPUS (0x15) → FRDY high; done three times, from a routine copied to SRAM at 0x20000000 | user-signature mode serves the fixture; default erased (all 0xFF) | D |
-| PMC CKGR_MOR | all | key 0x37, crystal enable, start-up 0x3E, then MOSCSEL (final 0x01003E09) | storage with key check; MOSCXTS/MOSCSELS derived | D |
-| PMC CKGR_PLLAR / PMC_MCKR | all | panel 0x20133F01 / 0x12; M7 0x20183F01 / 0x102 | storage; LOCKA, MCKRDY derived | D |
-| PMC PCER0/1, PCSR0/1 | all | panel enables PIOA-E (PID 9-13) and PID 45; M7 enables PID 10-12, 16, 17 | bitmask storage | D |
-| PMC_PCR | M7 | CMD=0 reads, CMD=1 writes (e.g. 0x1000100A) | per-PID config, EN tied to PCSR | D |
-| WDT_MR | all | 0x00008000 (WDDIS) | write-once; enabling would trap | D |
-| PIOA-PIOE | all | pull-ups, multi-drive, peripheral function (ABCDSR), outputs | storage; undriven input reads trap | D |
-| SCB SHCSR | M7 | 0x00070000 (MemManage, BusFault, UsageFault enabled) | storage | D |
-| MPU | M7 | regions over flash, SRAM, peripherals, 0x60000000 and 0x70000000 (256 MB each), and one small non-cacheable SRAM region | stored, not enforced | D |
-| Caches | M7 | ICIALLU once, DCISW ×512, then CCR IC/DC set (0x00030200) | geometry from datasheet/TRM; maintenance no-ops | D |
-| SysTick | panel | RVR 119,999, CVR 0, CSR 7 | counts emulated instructions; exception due → trap | D |
-| SHPR3 byte 0xE000ED23 | panel | 0xF0 (SysTick priority) | byte storage | D |
+- `PULLUP_HIGH`: an input with its internal pull-up enabled reads 1.
+- `FLOAT_LOW`: an input with no pull-up reads 0.
+- `ANALOG_MIDSCALE`: ADC channels read 0x800.
+- `MISO_IDLE_HIGH`: SPI receive data reads 0xFF.
+- `SLAVE_STRAP`: PC11 is 1 on slave A and 0 on slave B.
 
-### What the traces say about the hardware
+Results under `assumed` are exploratory. The panel screens above rely on PULLUP_HIGH/FLOAT_LOW for start-up pin reads; their content is decided by the user signature.
 
-- **Clocks.** The panel's PLL multiplies by 20 and its master clock divides by 2: 120 MHz from a 12 MHz crystal, the SAM4E maximum. The SysTick reload of 119,999 (a 1 ms tick at 120 MHz) independently agrees. The master and slaves use ×25 and divide by 2: a 300 MHz core and 150 MHz bus, the SAM E70 maximum. The 12 MHz crystal is an inference; the firmware never states it.
-- **External memory.** Both M7 images map 256 MB MPU regions at 0x60000000 and 0x70000000 and set SDRAMEN in the bus matrix. That's consistent with all8's note of SDRAM on the master. The slave image also does it, although all8 reports empty slave SDRAM footprints on an Argon8 board, so the slave code may be shared board init.
-- **Audio buffer.** The slave's last MPU region starts at 0x2045F7E0 with a 4 KB size, which hardware aligns down to 0x2045F000: the slave audio DMA buffer address all8 reports. The master has a similar small region at 0x2045C400 (32 KB, effective 0x20458000).
-- **Factory signature.** The panel reads its 512-byte user signature three times. With the erased fixture it carries on; whether that is the "product gate" all8 describes, and what it decides, is not yet traced.
+## What the traces say about the hardware
 
-## Assumptions and limits
+| Finding | Evidence |
+|---|---|
+| Panel core 120 MHz; master/slaves 300 MHz core, 150 MHz bus (12 MHz crystal inferred) | PLL/MCK settings; SysTick reloads 119,999 (panel) and 299,999 (master): 1 ms ticks |
+| **Panel UART0 = MIDI** at 31,250 baud | BRGR CD = 240 at 120 MHz |
+| **Panel UART1 = link to the master** at 500,000 baud | BRGR CD = 15; carries the start-up handshake |
+| Panel timers: TC0 ch0 4 kHz, ch1 ~100 kHz, ch2 33 Hz | RC values and clock selections; all three interrupt |
+| Panel analogue inputs: AFEC0 channel 14, AFEC1 channels 4-6 | channel enables (which control is which is unknown) |
+| Panel PWM channels 0, 1, 3 at 2% duty | likely LED or display brightness |
+| Master external SDRAM; 256 MB MPU regions at 0x60000000 and 0x70000000 | MPU set-up, MATRIX SDRAMEN |
+| Master uses I2C (TWIHS0) and quad-SPI flash (QSPI) | register initialisation |
+| Slave reads **PC11** once at start-up, inverted, stored at 0x20400D4C | most likely the slave index of the two slave chips |
+| Slave audio buffer area at 0x2045F000 is non-cacheable | slave MPU region, matching all8's audio DMA buffer |
+| Factory signature: byte 0x0C must be 0x19 | the panel's own behaviour with erased and synthetic signatures |
 
-- Part numbers (SAM4E panel; SAM E70/S70/V70 Q20 master/slaves) are inferred from public research and register bases, not board markings.
-- One emulated instruction counts as one cycle for SysTick. Not cycle-accurate.
-- Status bits settle immediately (no oscillator start-up, PLL lock or flash-command delays).
-- The user signature is the erased state by default. Any other fixture must be a JSON file marked `"synthetic": true`; real units' signatures are never used.
-- PIO reset values (PIO-controlled, pull-ups enabled) are the documented default for most pins, not per-pin.
-- Unicorn has no NVIC, exception entry or exception return of its own. Interrupt delivery is the main missing piece; an interrupt that becomes due stops the run.
-- The last partial page of each image is padded with 0xFF, so reads just past the image end do not trap.
+Firmware quirks found (both harmless on hardware):
+
+- **Master `SysTick_Config()`**: the CMSIS NVIC calls for SysTick's negative IRQ number index out of range, writing 0x80000000 to 0x0000E17C, 0x0000E27C and 0x0000E0FC. On a SAM E70 booting from flash these land in the flash write buffer and do nothing; the boot-memory model records them.
+- **Panel `pwm_channel_init()`** computes the SAM4E `PWM_CAEx` address with channel × 8 instead of the channel number, so channels 1-3 write reserved offsets 0x504/0x604/0x704, which hardware ignores; the PWM model records them.
+
+## Exception model
+
+ARMv7-M exception entry and return wrapped around Unicorn (`emulator/exceptions.py`):
+- priorities with the implemented bit counts (4 bits on SAM4E, 3 on SAM E70) and PRIGROUP;
+- PRIMASK, BASEPRI and FAULTMASK masking; nesting and tail-chaining;
+- basic and floating-point stack frames, 8-byte realignment, MSP/PSP;
+- EXC_RETURN handling; SVC, PendSV, SysTick, and level-sensitive peripheral interrupts.
+
+Unicorn's own IPSR stays 0, so firmware reading IPSR sees thread mode; ICSR.VECTACTIVE is correct. Masked interrupts are re-checked every 8 instructions, so delivery after CPSIE can be up to 8 instructions late. Faults stop the run instead of entering fault handlers.
+
+The panel has taken about 50,000 interrupts across SysTick, three timer channels and UART1. The master and slaves take SysTick during their start-up delays.
+
+Instruction limits are enforced at instruction boundaries by the emulator rather than by Unicorn's `count`: Unicorn occasionally hooked one extra, unexecuted instruction, which made a 60 M run report 60,000,001. Runs split into chunks now match single runs exactly (tested).
+
+## Peripheral models added in this pass
+
+| Model | Roles | Notes |
+|---|---|---|
+| Exceptions, ICSR/AIRCR/SCR/CCR, NVIC delivery | all | see above |
+| UART (with PDC), USART, SAM E70 UART | panel; master/slave | TX capture, RX feed, level IRQ, baud from configured MCK; instant transmission |
+| AFEC0/1 | panel | conversion on START/FREERUN; values from the board profile |
+| PWM | panel | channel storage, duty report, reserved-offset writes recorded |
+| TC (3 channels per block) | all | counts on virtual time via MCK/core ratio; RC/RA/RB compare and overflow interrupts |
+| SPI with PDC; SPI | panel; master/slave | TX log with GPIO latch snapshots; MISO from board profile |
+| TWIHS (I2C) | master/slave | a real transfer stops the run, naming the device address |
+| QSPI | master/slave | the first instruction frame stops the run, naming the instruction |
+| MATRIX, SDRAMC | master/slave | JEDEC init commands logged; RAM sized from the firmware's own geometry mapped at 0x70000000 |
+| Boot memory | master/slave | application mirror at 0x00010000+, flash write-buffer writes recorded |
+| Board profiles | all | strict/assumed as above |
+| OLED decoder (`emulator/display.py`) | panel | SSD1306-family protocol to PNG, no Pillow needed |
 
 ## Not implemented
 
-UART/USART, SPI/TWI (display bus), SMC/SDRAMC and the bus matrix, XDMAC, timers (TC), ADC (joystick), SSC/I2S (audio), exception delivery and return, inter-processor links, the user-signature "product gate" decision, and anything that writes flash.
+XDMAC (the next blocker on all three M7 instances), the inter-processor links, I2C/QSPI devices, SSC/I2S audio, real UART line timing, fault handlers, and anything that writes flash.
 
-## Next single concrete task
+## Next concrete tasks
 
-Model **exception entry and return** (stacking, EXC_RETURN, VTOR-relative vector fetch, priorities from SHPR/IPR), test it on a synthetic SysTick handler, and let the panel take its first SysTick interrupt. The panel's SysTick is due about 120,000 instructions after it was enabled, so it will be the next stop after UART1, and every later milestone (display refresh, input scanning, inter-processor messages) depends on interrupts. UART1 and the bus matrix are small register models to add alongside it.
+1. **XDMAC** (SAM E70 DMA): channel registers, linked-list descriptors and memory-to-memory transfers first. The master and both slaves stop on it.
+2. **Panel ↔ master link**: connect panel UART1 (500 kbaud) to the master's matching serial port, so the panel's `03 04 F0 01 01 00` reaches stock master code. Find which master UART/USART is configured at 500 kbaud, then run the two processors on one virtual clock.
+3. **Panel inputs (H3.4)**: map the GPIO pins and ADC channels read in the main loop to physical controls. The assumed board already lists every pin read (`pins_assumed`), which is the starting point.

@@ -16,18 +16,26 @@ Put your own official update files in `stock/` (names in [docs/EMULATOR_H2.md](.
     python -m emulator status stock                      # where each processor stops with all models
     python -m emulator run stock --role panel            # JSON report in cobalt_work/panel-h3.json
     python -m emulator run stock --role master --mode strict --limit 1000000
+    python -m emulator status stock --board assumed      # labelled assumptions for board inputs
+    python -m emulator display stock                     # panel OLED frames drawn by the stock firmware (PNG)
+    python -m emulator display stock --signature research/fixtures/synthetic-cobalt8m-signature.json
     python -m unittest discover -s emulator/tests -t .  # tests (also run by npm test)
 
 Modes: `strict` has no peripheral models, `scb` stores only VTOR and CPACR (both match the original interpreter's pinned runs), and `h3` uses every model implemented so far. `--signature fixture.json` supplies a user-signature fixture, which must be marked `"synthetic": true`. The default is the erased state.
 
-`status --record` rewrites `research/cobalt8-2.1-h3-stops.json`. Do that deliberately when a new model moves a stop; the tests fail if a stop changes otherwise.
+`--board strict` (default) stops whenever firmware reads an input whose level depends on the circuit board; `--board assumed` applies the labelled assumptions in `emulator/board.py` and lists every pin it assumed. `--slave-instance A|B` selects the slave index strap.
+
+`status --record` rewrites `research/cobalt8-2.1-h3-stops.json` (or `-assumed.json`). Do that deliberately when a new model moves a stop; the tests fail if a stop changes otherwise. `COBALITE_STOCK_TESTS=full` adds the slower real-image tests.
 
 ## Layout
 
 - `image.py`: pinned image loading (reuses `tools/cobalt_fetch_probe.decode`), per-role memory descriptors
-- `cpu.py`: Unicorn backend, memory map, traps, instruction counting, event scheduling
+- `cpu.py`: Unicorn backend, memory map, traps, exact instruction counting, event queue, boundary stops
+- `exceptions.py`: ARMv7-M exception entry/return, priorities, masking, nesting, FP frames
 - `bus.py`: MMIO dispatch and access ledger; unclaimed accesses trap
-- `peripherals/`: SCS (VTOR, CPACR, SHCSR, MPU, M7 caches, SysTick, NVIC storage), EEFC and flash window, PMC, WDT, PIO
+- `board.py`: strict and assumed board-input profiles
+- `display.py`: SSD1306-family OLED decoder and dependency-free PNG writer
+- `peripherals/`: SCS (VTOR, CPACR, SHCSR, ICSR, AIRCR, MPU, M7 caches, SysTick, NVIC), EEFC, flash window and boot memory, PMC, WDT, PIO, UART/USART, AFEC, PWM, TC, SPI (with PDC), TWIHS, QSPI, MATRIX, SDRAMC
 - `machine.py`: composes one processor for a mode
 - `differential.py`: comparison against `tools/cobalt_reset_trace.py`
 - `tests/`: synthetic fixtures (tiny assembler and container encoder) plus real-image checks that skip when `stock/` is empty

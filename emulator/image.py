@@ -38,15 +38,16 @@ class RoleMemory:
     eefc_base: int
     pmc_base: int
     mpu_regions: int
+    prio_bits: int
     notes: str = ''
 
 
 MEMORY = {
-    'panel': RoleMemory('panel', 'SAM4E (inferred; SAM4E8 or SAM4E16)', 'CORTEX_M4', 0x20000000, 0x20000, 0x400E0A00, 0x400E0400, 8,
+    'panel': RoleMemory('panel', 'SAM4E (inferred; SAM4E8 or SAM4E16)', 'CORTEX_M4', 0x20000000, 0x20000, 0x400E0A00, 0x400E0400, 8, 4,
                         'Application linked at 0x410000; bootloader region 0x400000-0x40FFFF is not in the update file.'),
-    'master': RoleMemory('master', 'SAM E70/S70/V70 Q20 family (inferred)', 'CORTEX_M7', 0x20400000, 0x60000, 0x400E0C00, 0x400E0600, 16,
+    'master': RoleMemory('master', 'SAM E70/S70/V70 Q20 family (inferred)', 'CORTEX_M7', 0x20400000, 0x60000, 0x400E0C00, 0x400E0600, 16, 3,
                          'TCM configuration (GPNVM) and external SDRAM are unverified.'),
-    'slave': RoleMemory('slave', 'SAM E70/S70/V70 Q20 family (inferred)', 'CORTEX_M7', 0x20400000, 0x60000, 0x400E0C00, 0x400E0600, 16,
+    'slave': RoleMemory('slave', 'SAM E70/S70/V70 Q20 family (inferred)', 'CORTEX_M7', 0x20400000, 0x60000, 0x400E0C00, 0x400E0600, 16, 3,
                         'The same image runs on two slave processors.'),
 }
 

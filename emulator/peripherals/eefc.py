@@ -134,3 +134,42 @@ class FlashWindow(Peripheral):
         if offset + size > len(src):
             raise Trap(f'read beyond {self.eefc.mode} area at {self.BASE + offset:#010x}', self.machine.bus.pc)
         return int.from_bytes(src[offset:offset + size], 'little')
+
+
+class BootMemory(Peripheral):
+    """SAM E70 boot memory at 0x00000000-0x003FFFFF (Cortex-M7 roles).
+
+    Evidence: SAM E70 datasheet, Product Mapping / Memories: with GPNVM1 set (boot from flash) internal flash is
+    mirrored at 0x00000000; writes into the flash address space only load the EEFC latch buffer and change
+    nothing until an EEFC write command, which this emulator never accepts. Observed in Cobalt 2.1: the master
+    runs CMSIS SysTick_Config(), whose NVIC_DisableIRQ/ClearPendingIRQ/EnableIRQ calls for the negative
+    SysTick_IRQn index out of range and write 0x80000000 to 0x0000E17C, 0x0000E27C and 0x0000E0FC.
+
+    Limits: whether TCM is enabled (GPNVM bits 7-8, which would put ITCM at 0x00000000) is not known; no EEFC
+    GPNVM command has been observed, which is consistent with the default (TCM off). Reads below 0x10000 are the
+    absent bootloader and trap; reads at 0x10000 and above mirror the application image.
+    """
+    NAME = 'boot memory'
+    BASE = 0x00000000
+    SIZE = 0x00400000
+    EVIDENCE = 'SAM E70 datasheet boot memory mapping; Cobalt 2.1 master SysTick_Config() stray writes.'
+
+    def __init__(self, machine, image: bytes):
+        super().__init__(machine)
+        self.image = image
+        self.latch_writes = []
+
+    def read(self, offset, size):
+        off = offset - 0x10000
+        if off < 0 or off + size > len(self.image):
+            raise Trap(f'read of boot memory {offset:#010x} outside the application mirror', self.machine.bus.pc)
+        return int.from_bytes(self.image[off:off + size], 'little')
+
+    def write(self, offset, size, value):
+        self.latch_writes.append((offset, size, value))
+        return True
+
+    def describe(self):
+        d = super().describe()
+        d['latch_buffer_writes'] = [f'{o:#x}={v:#x}' for o, _, v in self.latch_writes[:16]]
+        return d
