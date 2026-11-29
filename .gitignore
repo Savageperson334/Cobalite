@@ -14,3 +14,9 @@ stock/
 # Local tooling
 node_modules/
 .DS_Store
+
+# Local firmware acquisition and emulation artifacts
+CobaltStock/
+cobalt_work/
+__pycache__/
+*.pyc
