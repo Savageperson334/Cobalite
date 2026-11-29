@@ -1,0 +1,64 @@
+{
+  "format": "cobalite-h3-stops-v1",
+  "mode": "h3",
+  "instruction_limit": 5000000,
+  "signature_fixture": "erased (all 0xFF; no product identity)",
+  "backend": "unicorn 2.1.4",
+  "note": "Where each role stops with the h3 models. Re-record deliberately when a model is added; tests fail if a stop changes unexpectedly. Metadata only, no firmware bytes.",
+  "roles": {
+    "panel": {
+      "image_sha256": "2bf96abfc7114188416900ede3102a58eae56385d034258c68919a68040bce7a",
+      "instructions_completed": 47607,
+      "stop_pc": "0x415004",
+      "reason": "unmodeled write at 0x40060600 (4 bytes, value 0xac)",
+      "models": [
+        "SCS",
+        "EEFC",
+        "flash window",
+        "PMC",
+        "WDT",
+        "PIOA",
+        "PIOB",
+        "PIOC",
+        "PIOD",
+        "PIOE"
+      ]
+    },
+    "master": {
+      "image_sha256": "916b66a848e74231465d85e16077d330ef28dc26decfa1f68a8be8ebaa88115f",
+      "instructions_completed": 244327,
+      "stop_pc": "0x410af8",
+      "reason": "unmodeled write at 0x40088124 (4 bytes, value 0x10)",
+      "models": [
+        "SCS",
+        "EEFC",
+        "flash window",
+        "PMC",
+        "WDT",
+        "PIOA",
+        "PIOB",
+        "PIOC",
+        "PIOD",
+        "PIOE"
+      ]
+    },
+    "slave": {
+      "image_sha256": "cebc71da42281624cdaeab2efb7a2eb1e05ca4f6349b48a0da8582ac5676b915",
+      "instructions_completed": 49889,
+      "stop_pc": "0x410e88",
+      "reason": "unmodeled write at 0x40088124 (4 bytes, value 0x10)",
+      "models": [
+        "SCS",
+        "EEFC",
+        "flash window",
+        "PMC",
+        "WDT",
+        "PIOA",
+        "PIOB",
+        "PIOC",
+        "PIOD",
+        "PIOE"
+      ]
+    }
+  }
+}

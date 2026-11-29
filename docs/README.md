@@ -6,6 +6,8 @@ Working documents, not specifications. Newer build notes supersede older ones wh
 
 - [CLAUDE_EMULATOR_PLAN.md](CLAUDE_EMULATOR_PLAN.md): active H3/H4 implementation handoff for stock firmware emulation, panel integration and later alternate firmware.
 
+- [H3 progress](../research/H3-progress.md): current emulator status, differential results, register ledger and next task. Emulator usage: [emulator/README.md](../emulator/README.md).
+
 - [EMULATOR_H2.md](EMULATOR_H2.md): original stock startup execution, pinned inputs, reproduction and next emulator gates.
 
 - [FRONT_PANEL_H1.md](FRONT_PANEL_H1.md): latest physical panel mock, event model and native input layer.

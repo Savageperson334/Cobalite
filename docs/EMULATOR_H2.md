@@ -29,6 +29,9 @@ The supplied MODALapp 3.0 Windows installer was unpacked offline, without launch
 `python tools/cobalt_fetch_probe.py fetch --out stock` tries candidate vendor URL paths, validates packet structure, checksums, roles and vectors before writing a complete set, and refuses to overwrite differing local files. URL candidates are not independently verified live; the research environment could not access the hosts. Prefer official vendor distribution and comply with its terms. No installer, binary, decoded image, or extracted proprietary resource is committed.
 
 ## Next emulator gates
+
+Gate 1 is done and gate 2 is in progress in the [H3 emulator](../emulator/README.md); see [H3 progress](../research/H3-progress.md).
+
 1. Establish a reference ARM execution engine (Unicorn or suitable Cortex-M emulator) and compare the startup trace against the limited interpreter.
 2. Model flash-controller initialization, clock/status registers and factory-signature behavior from verified device documentation. Stop on unexplained reads instead of inventing successful responses.
 3. Map the panel display write path, reconstruct its framebuffer/commands, then attempt the original boot display.
