@@ -31,6 +31,9 @@ class Asm:
     def subs(self, rd, rn, rm):
         self.raw(0x1A00 | rm << 6 | rn << 3 | rd)
 
+    def tst(self, rn, rm):
+        self.raw(0x4200 | rm << 3 | rn)
+
     def cmp(self, rn, imm):
         self.raw(0x2800 | rn << 8 | imm)
 

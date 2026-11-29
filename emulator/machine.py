@@ -72,9 +72,12 @@ class Machine:
                 for name, base, first in (('TC0', 0x4000C000, 23), ('TC1', 0x40010000, 26), ('TC2', 0x40014000, 47),
                                           ('TC3', 0x40054000, 50)):
                     self.models.append(self.bus.attach(TC(self, name, base, [first, first + 1, first + 2], e70=True)))
+                self.spis = {}
                 for name, base, pid in (('SPI0', 0x40008000, 21), ('SPI1', 0x40058000, 42)):
-                    self.models.append(self.bus.attach(SPI(self, name, base, pid)))
-                self.models.append(self.bus.attach(QSPI(self)))
+                    self.spis[name] = self.bus.attach(SPI(self, name, base, pid))
+                    self.models.append(self.spis[name])
+                self.spis['QSPI'] = self.bus.attach(QSPI(self))
+                self.models.append(self.spis['QSPI'])
                 self.xdmac = self.bus.attach(XDMAC(self))
                 self.models.append(self.xdmac)
                 # XDMAC peripheral request numbers (SAM E70 datasheet): TX, RX per port.
@@ -84,8 +87,8 @@ class Machine:
                     port = self.uarts[name]
                     port.dma_tx_id, port.dma_rx_id = tx, tx + 1
                     self.dma_targets[tx], self.dma_targets[tx + 1] = port, port
-                for spi in (m for m in self.models if isinstance(m, SPI)):
-                    tx = 1 if spi.NAME == 'SPI0' else 3
+                for name, tx in (('SPI0', 1), ('SPI1', 3), ('QSPI', 5)):
+                    spi = self.spis[name]
                     spi.dma_tx_id, spi.dma_rx_id = tx, tx + 1
                     self.dma_targets[tx], self.dma_targets[tx + 1] = spi, spi
                 self.matrix = self.bus.attach(Matrix(self))

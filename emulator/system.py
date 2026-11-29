@@ -12,6 +12,12 @@ Wiring (evidence and assumptions):
     near that rate (CD 18 at 150 MHz = 520,833 baud, 4.2 % apart). The pairing is an inference.
   * master UART1 and UART3 <-> each slave's UART4: all three run at 625,000 baud (CD 15 at 150 MHz). Which
     master port reaches which slave is unknown; LINK_SLAVE_MAP assumes UART1 <-> slave A, UART3 <-> slave B.
+  * master SPI0 (chip select 0) <-> slave A SPI0 and master QSPI <-> slave B SPI0 (SPI_LINK_MAP). Evidence:
+    the master's SPI0 receive handler reports "Slave 0 responded DSP ready" and its QSPI handler "Slave 1";
+    each slave configures SPI0 in slave mode and answers 0x5555 with 0xFFF1. Which physical slave sits on
+    which master port is unknown; the pairing with slave A/B follows LINK_SLAVE_MAP and is an assumption.
+    Frames are exchanged when the master's frame ends; the slave's registers change at once and its CPU
+    sees them from its next instruction (it is paused at a boundary while another processor runs).
 Limits: bytes cross only at quantum boundaries (up to one quantum of extra latency); line timing, baud
 mismatch effects, parity/framing errors and receiver overrun are not modelled (the receive queue never
 overflows). The run stops when any processor stops.
@@ -20,10 +26,11 @@ from __future__ import annotations
 
 from .image import load_folder
 from .machine import Machine
-from .peripherals import ERASED_SIGNATURE
+from .peripherals import ERASED_SIGNATURE, SPILink
 
 CORE_HZ = {'panel': 120_000_000, 'master': 300_000_000, 'slave': 300_000_000}
 LINK_SLAVE_MAP = {'UART1': 'A', 'UART3': 'B'}
+SPI_LINK_MAP = {'SPI0': 'A', 'QSPI': 'B'}
 
 
 class Link:
@@ -47,7 +54,7 @@ class Link:
 
 
 class System:
-    def __init__(self, folder, board='assumed', signature=ERASED_SIGNATURE, quantum_us=10.0):
+    def __init__(self, folder, board='assumed', signature=ERASED_SIGNATURE, quantum_us=10.0, spi_links=True):
         images = load_folder(folder)
         self.quantum_us = quantum_us
         self.m = {'panel': Machine(images['panel'], 'h3', signature, board=board),
@@ -60,6 +67,11 @@ class System:
             s = self.m[f'slave {inst}']
             self.links.append(Link(f'master {port} <-> slave {inst} UART4', ('master', mm.uarts[port]),
                                    (f'slave {inst}', s.uarts['UART4'])))
+        self.spi_links = []
+        if spi_links:
+            for port, inst in SPI_LINK_MAP.items():
+                self.spi_links.append(SPILink(f'master {port} <-> slave {inst} SPI0', mm.spis[port],
+                                              self.m[f'slave {inst}'].spis['SPI0']))
         self.time_us = 0.0
         self.stopped = None
 
@@ -83,7 +95,8 @@ class System:
                                                             'pc': f'{self.stopped[1]["stop_pc"]:#x}'},
                'processors': {k: {'instructions': m.cpu.completed, 'interrupts': m.exceptions.describe()['taken']}
                               for k, m in self.m.items()},
-               'links': [l.describe() for l in self.links]}
+               'links': [l.describe() for l in self.links],
+               'spi_links': [l.describe() for l in self.spi_links]}
         console = self.m['master'].uarts['USART0'].tx
         out['master_console'] = console.decode('latin1')
         return out

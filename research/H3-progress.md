@@ -11,7 +11,7 @@ Against [the H3/H4 plan](../docs/CLAUDE_EMULATOR_PLAN.md). Inputs: the owner's t
 | H3.2 panel startup peripherals | **Done for start-up.** Clocks, flash controller and user signature, watchdog, GPIO, MPU, caches, SysTick, NVIC and **exception entry/return**, UARTs, ADC, PWM, timer/counters and SPI are modelled. The panel runs its main loop with interrupts. |
 | H3.3 stock OLED output | **Reached.** The original panel firmware initialises the display and draws its own screens; the emulator decodes them from the SPI traffic the firmware generates. See below. |
 | H3.4 input and navigation | Not started; GPIO/ADC input paths are identified (below). |
-| H3.5 master and slaves | **In progress.** All four processors (panel, master, slave A, slave B) run together on one virtual clock with serial links (`python -m emulator system stock`). The panel's start-up handshake reaches the stock master over UART4. The master's own debug console is captured. The master and slave hand-shake over SPI ("DSP ready", `0xFFF1`), which does not happen yet; see "Master and slaves" below. |
+| H3.5 master and slaves | **Handshake complete.** All four processors run together on one virtual clock (`python -m emulator system stock`). The panel's start-up message reaches the master over UART4. The master finds both slaves over SPI and prints "Slave 0/1 responded DSP ready", purely from modelled SPI semantics with no injected words (see "The SPI handshake" below). The master then stops at its first I2C transfer to device 0x0A (not modelled). |
 | H3.6 audio | Path identified from the slave firmware (below); no samples yet. |
 
 ## Headline: the panel draws its own screens
@@ -46,7 +46,53 @@ Under the earlier `FLOAT_LOW` guess for PA3 it then printed `I2C Sync test faile
 - The **QSPI** handler (IRQ 43; QSPI is in plain SPI mode, MR 0x804) does the same for "Slave 1 responded DSP ready" and PC19.
 - When both have answered, a routine reconfigures SPI0/QSPI interrupts and sets the flag.
 
-The master's SPI0 and QSPI are SPI masters; each slave's SPI0 is an SPI slave (MR bit 0 clear). The master has not started a transfer yet, so the start condition is still unknown. Its enabled interrupts are UART1/3/4, TWIHS0, SPI0 and QSPI; no GPIO.
+The master's SPI0 and QSPI are SPI masters; each slave's SPI0 is an SPI slave (MR bit 0 clear). The master's enabled interrupts during start-up are UART1/3/4, TWIHS0, SPI0 and QSPI; no GPIO.
+
+### The SPI handshake (traced from the firmware, reproduced in the emulator)
+
+Every construction of `0xFFF1` and every master instruction that starts a transfer:
+
+- **Slave.** `0xFFF1` is built in one place, 0x43F8D0, inside the slave's SPI0 receive handler (vector 0x43F895). On RDRF it reads the word. Only if the word is `0x5555` does it set the flag at 0x2040176F, call `spi_write(SPI0, 0xFFF1)` (0x4105C5: wait for TDRE, write TDR), drive PD9 low and PD7 high, and disable its SPI0 interrupt. **The slave does not prepare `0xFFF1` before it is clocked.** It answers only after receiving `0x5555`.
+- **Master.** The wait loop at 0x443BD0 polls the flag at 0x20402E08 with a 201 ms timeout. On each timeout (0x443D3C) it toggles PD8. Then, for each slave still at state ≤ 2, it sends one `0x5555`: SPI0 via 0x411423 (wait TDRE, write TDR) and QSPI via 0x410DF1 (wait TDRE and TXEMPTY, write TDR, wait TDRE). These are the only transfer starts. The SPI0/QSPI receive handlers check for `0xFFF1`, print the message, set the slave's state to 3 and drive PD9 or PC19 low.
+
+The causal chain, as the emulator now runs it:
+
+| Virtual time | Event |
+|---|---|
+| 254.8 ms | First timeout. Master sends `0x5555` on SPI0 and QSPI. Each slave's shift register is still at its reset value, so the master receives `0x0000` and the slave sets UNDES. Each slave's handler sees `0x5555` and writes `0xFFF1` to TDR. It goes straight into the empty shift register (TDRE stays set) and waits there. Nothing is transmitted until the master clocks again. |
+| 455.8 ms | Second timeout (201 ms later). Master sends `0x5555` again and clocks out `0xFFF1` from both slaves. The master prints "Slave 0 responded DSP ready" and "Slave 1 responded DSP ready". |
+
+So the missing piece was peripheral semantics, not board wiring. Specifically: a transmit register that only loads the shift register, full-duplex exchange driven by the master's clock, and slave underrun behaviour. The SPI links themselves are one labelled assumption (`SPI_LINK_MAP`: master SPI0 ↔ slave A, QSPI ↔ slave B). The firmware's "Slave 0"/"Slave 1" naming supports two separate links, but not which physical slave is on which. A test (`COBALITE_STOCK_TESTS=system`, about 4 minutes) checks the exact frames.
+
+**QSPI WDRBT.** The master's QSPI_MR is 0x804: SPI mode, 16-bit, WDRBT set. The SAM E70 datasheet's QSPI chapter says SPI mode does not support WDRBT and the bit must be ignored. The register description in the same family of documents describes it as "a transfer can start only if QSPI_RDR is empty". These conflict. The model ignores WDRBT by default (`honour_qspi_wdrbt = False`) and has a switch for the other reading. **Both give the same handshake**, because the master reads RDR in its interrupt handler long before the next timeout. SPI_MR.WDRBT (bit 5) on SPI0/SPI1 is modelled as documented.
+
+### PD10 and PA1: what drives them
+
+Configuration seen at run time (snapshot after the handshake):
+
+| Processor | Pin | Configuration |
+|---|---|---|
+| slave A/B | PD10 | PIO input, interrupt enabled, AIMMR clear: **any edge** (ASF attribute 0x20 without AIME) |
+| slave A/B | PA1 | PIO input, interrupt enabled, any edge (attribute 0x40 without AIME) |
+| master | PD10 | **PIO output** (OSR bit 10) |
+| master | PD8, PD9, PD11, PD7, PD1, PC19 | PIO outputs. PD8 toggles on every handshake timeout; PD9/PC19 go low when slave 0/1 answers. |
+| master | PB3 | peripheral B = **PCK2** (programmable clock output; datasheet pin table). PCK2 = UPLL 480 MHz / 41 = **11.707 MHz** (PMC_PCK2 0x283; the UTMI PLL is 480 MHz with a 12 or 16 MHz crystal). |
+| master | PA1 | PIO input |
+
+**The master toggles its own PD10 once per audio block.** The master's XDMAC interrupt handler (IRQ 58, vector 0x42A741) checks for channel 0's end of block. It then calls 0x42A664, which reads PD10's level and drives it to the opposite level (SODR/CODR 0x400). That routine then points XDMAC channels 3 and 5 at a double buffer at 0x2045B800/+0x800 and enables channels 2–5: SPI0/QSPI transmit and receive, to clock the slaves' blocks in. The slaves' PD10 handler reacts to **either edge** and arms its SPI0 transmit DMA from its own double buffer. A once-per-block toggle on the master matches an any-edge handler on the slaves. Master PD10 → slave PD10 is therefore the likely wiring. It is still **not assumed**: no link is modelled, and nothing here drives a slave pin from a master output. PA1's source is not found. The master never drives PA1, and none of the master's outputs found so far behaves like a timing reference.
+
+**What starts the block clock.** Master XDMAC channel 0 must complete a block, and it is paced by the audio interface. Before that, the master configures PCK2 (11.707 MHz on PB3) and writes I2C device 0x0A register 0x0004. That is consistent with an audio codec taking PCK2 as its master clock. For example, the SGTL5000's I2C address is 0x0A and its CHIP_CLK_CTRL register is at 0x0004. This is a hypothesis; the device is not modelled.
+
+### Labelled experiment: synthetic edges on slave PD10 and PA1
+
+`python tools/h3_pio_edge_experiment.py` boots the system to the master's I2C stop (458 ms). It then drives four rising/falling pairs, 1 ms apart, on **slave A's PD10 only** and **slave B's PA1 only**, with the other processors paused. Every level is logged in the PIO model with the label `SYNTHETIC EXPERIMENT`. It is not part of the boot path, and nothing in the normal run drives these pins.
+
+| Pin | Firmware reaction |
+|---|---|
+| PD10 (slave A) | 8 PIOD interrupts (both edges). Each one flips the buffer (parity byte 0x2040176D counts 2 per pair) and points XDMAC channel 0 at the other half of 0x2045F000/+0x800 (CSA 0x2045F000 ↔ 0x2045F800, DA = SPI0_TDR, PERID 1). The channel is enabled, moves **two halfwords** (shift register + TDR) and then **waits for SPI0 transmit requests**, which only come when the master clocks frames. |
+| PA1 (slave B) | 8 PIOA interrupts (both edges). The handler stores a microsecond timestamp (SysTick-based: 458,734, 459,734, … µs, one per millisecond) at 0x20402800 + 8 × index and 0x2040BBF8. No DMA or SPI activity. |
+
+This confirms the PIO edge model end to end against the stock handlers: ISR read-to-clear through ASF's `pio_handler_process`, and the IMR mask. It also confirms the slave half of the block pipeline. The slave is ready to stream as soon as the master clocks it.
 
 **What the slaves do.** Each slave's main loop is a message queue: it waits for 4-byte messages in a ring buffer at 0x2040AFEC, filled by interrupt handlers. It also has two pin-change interrupts, registered through ASF's `pio_handler_set()`:
 - **PD10, rising edge**: the audio block clock. It sets the main loop's flag, flips between two 2 KB halves of the buffer at **0x2045F000**, points XDMAC channel 0 (**SPI0 transmit**, 16-bit) at the current half and enables it. So each slave renders audio into a double buffer and streams finished blocks to the master over SPI as the SPI slave. 0x2045F000 is the non-cacheable region in the slave's MPU set-up, and all8's audio buffer address.
@@ -146,22 +192,27 @@ Instruction limits are enforced at instruction boundaries by the emulator rather
 | AFEC0/1 | panel | conversion on START/FREERUN; values from the board profile |
 | PWM | panel | channel storage, duty report, reserved-offset writes recorded |
 | TC (3 channels per block) | all | counts on virtual time via MCK/core ratio; RC/RA/RB compare and overflow interrupts |
-| SPI with PDC; SPI | panel; master/slave | TX log with GPIO latch snapshots; MISO from board profile |
+| SPI, QSPI (SPI mode), SPI with PDC (`peripherals/spi.py`) | all | timed full-duplex frames (bits × SCBR at the configured MCK); master and slave mode; slave shift register reset to 0, TDR→shift-register loading, UNDES, OVRES, NSSR, TXEMPTY; WDRBT; `SPILink` between processors; PDC/XDMAC paced by TDRE/RDRF; MISO from board profile when unlinked |
 | TWIHS (I2C) | master/slave | a real transfer stops the run, naming the device address |
-| QSPI | master/slave | the first instruction frame stops the run, naming the instruction |
+| QSPI serial-memory mode | master/slave | the first instruction frame stops the run, naming the instruction |
+| PIO input change interrupts | all | any edge / rising / falling / level per AIMMR, ELSR, FRLHSR; ISR read-to-clear; level re-assert; PIO clock gating; IRQ = PID |
+| PMC additions | master/slave | CKGR_UCKR/LOCKU (UTMI PLL), PMC_PCKx with PCKRDY and frequency report |
 | MATRIX, SDRAMC | master/slave | JEDEC init commands logged; RAM sized from the firmware's own geometry mapped at 0x70000000 |
 | Boot memory | master/slave | application mirror at 0x00010000+, flash write-buffer writes recorded |
 | Board profiles | all | strict/assumed as above |
 | OLED decoder (`emulator/display.py`) | panel | SSD1306-family protocol to PNG, no Pillow needed |
-| XDMAC | master/slave | 24 channels, linked-list views 0-3, memory-to-memory, peripheral-synchronised transfers to UART/USART/SPI; channels on unmodelled peripherals wait |
+| XDMAC | master/slave | 24 channels, linked-list views 0-3, memory-to-memory; SPI/QSPI channels move one unit per peripheral request (TDRE/RDRF); UART/USART transmit still per microblock; channels on unmodelled peripherals wait |
 | System (`emulator/system.py`) | all four | one virtual clock, 10 µs quanta, serial links between processors |
 
 ## Not implemented
 
-The master↔slave SPI links and whatever starts them, cross-chip GPIO wiring (PD10 block clock, PA1 sync), I2C and QSPI devices, SSC/I2S audio, real UART line timing, fault handlers, and anything that writes flash.
+Cross-chip GPIO wiring (PD10 block clock, PA1 sync), I2C devices (the master stops at device 0x0A), QSPI serial-memory devices, SSC/I2S audio, real UART line timing, CPU cycle timing (instruction counts are not cycles), fault handlers, and anything that writes flash.
+
+**Timing caveat found on the way.** The panel raises the OLED data/command line right after writing its third command byte to SPI_TDR, without waiting for TXEMPTY. Whether those bytes reach the display as commands depends on real CPU speed (flash wait states), which instruction-count time cannot resolve. The SPI log keeps both the latches at TDR write time (used by the decoder; it reproduces the known screens) and at frame end, and counts the frames where they differ (`latch_race_frames`).
 
 ## Next concrete tasks
 
-1. **Find what starts the master↔slave exchange.** Follow the master past its wait loop (what it does on timeout, and what it sends to the slaves on UART1/UART3), and find what makes each slave send `0xFFF1`. Then model the SPI link: master SPI0 / QSPI as SPI masters wired to each slave's SPI0 as SPI slave, full duplex, 16-bit.
-2. **Trace the PD10 block clock and the PA1 sync input** back to a master (or panel) output, probably the master's audio interface or a timer.
-3. **Panel inputs (H3.4)**: map the GPIO pins and ADC channels the panel main loop reads to physical controls; `board.pins_assumed` lists every pin read.
+1. **Identify I2C device 0x0A** from the full sequence of register writes the master makes (model it as a labelled board assumption only if the register map is unambiguous), then model SSC and the master's XDMAC channel 0 so the audio block clock comes from the firmware itself.
+2. **Decide the PD10 link** once the master toggles PD10 by itself: a labelled `GPIO_LINK` assumption (master PD10 → slave PD10), kept outside strict mode, with the any-edge evidence above.
+3. **Find PA1's source** (a master or panel output, or an external timing signal).
+4. **Panel inputs (H3.4)**: map the GPIO pins and ADC channels the panel main loop reads to physical controls; `board.pins_assumed` lists every pin read.

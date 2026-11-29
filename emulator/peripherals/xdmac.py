@@ -13,8 +13,10 @@ Descriptor UBC word: UBLEN 23:0, NDE 24, NSEN 25, NDEN 26, NVIEW 28:27; views 0-
 
 Semantics and limits:
   * Memory-to-memory channels run to completion as soon as they are enabled (no bus timing).
-  * Peripheral-synchronised channels move data when the peripheral asks: transmit channels to a modelled
-    UART/USART/SPI hand over each microblock at once; receive channels take bytes as the peripheral receives
+  * Peripheral-synchronised channels move data when the peripheral asks. SPI and QSPI channels move one data
+    unit per request: a transmit request while TDRE is set, a receive request while RDRF is set, so a block
+    takes as long as its frames on the bus. UART/USART transmit channels still hand over each microblock at
+    once (the UART models have no transmit timing); receive channels take bytes as the peripheral receives
     them. A channel whose peripheral is not modelled stays enabled and waits, like hardware with no
     requests, and is listed as waiting; no data is invented.
   * Fixed and incrementing addressing only; stride modes (SAM/DAM 2-3), MEMSET mode and flush/suspend trap.
@@ -102,7 +104,7 @@ class Channel:
 
     # Execution -------------------------------------------------------------------------------------
     def enable(self):
-        self.enabled, self.waiting = True, None
+        self.enabled, self.waiting, self._units = True, None, None
         self.used_list = bool(self.cndc & 1)
         if self.used_list:
             self.fetch((self.cndc >> 3) & 3)
@@ -122,8 +124,48 @@ class Channel:
         self.enabled = False
         return False
 
+    _units = None          # data units left in the current block (request-driven peripherals)
+    _running = False
+
     def run(self, budget=4096):
-        """Advance as far as data can move now."""
+        """Advance as far as data can move now. Re-entrant requests (a peripheral asking again while this
+        channel is feeding it) are absorbed by the loop already running."""
+        if self._running:
+            return
+        self._running = True
+        try:
+            self._run(budget)
+        finally:
+            self._running = False
+        self.x.update_irq()
+
+    def _run_units(self, target):
+        """One data unit per peripheral request: transmit while the peripheral reports space (SPI TDRE),
+        receive while it holds data (SPI RDRF). Returns True when the block finished and the channel goes on."""
+        if self._units is None:
+            self._units = self._block_bytes() // self.width
+        w = self.width
+        while self.enabled and self._units and target.dma_ready(self.perid):
+            self._units -= 1
+            if self.to_peripheral:
+                v = int.from_bytes(self._read(self.csa, w), 'little')
+                self._advance(w)
+                target.dma_put(self.perid, v)
+            else:
+                v = target.dma_get(self.perid)
+                self._write(self.cda, (v & ((1 << 8 * w) - 1)).to_bytes(w, 'little'))
+                if (self.cc >> 18) & 3:
+                    self.cda += w
+                self.bytes += w
+        if not self.enabled:
+            return False
+        if self._units:
+            self.waiting = f'{PERID_NAMES.get(self.perid, self.perid)} request'
+            return False
+        self._units, self.waiting = None, None
+        return self._finish_block()
+
+    def _run(self, budget):
         while self.enabled and budget:
             budget -= 1
             self._check()
@@ -136,6 +178,10 @@ class Channel:
             if target is None:
                 self.waiting = PERID_NAMES.get(self.perid, f'PERID {self.perid}')
                 break
+            if hasattr(target, 'dma_ready'):
+                if not self._run_units(target):
+                    break
+                continue
             if self.to_peripheral:
                 n = self._block_bytes()
                 data = self._read(self.csa, n)
@@ -160,7 +206,6 @@ class Channel:
         else:
             if self.enabled and not budget:
                 raise Trap(f'XDMAC channel {self.n}: more than 4096 blocks without stopping (circular list?)', self.x.pc())
-        self.x.update_irq()
 
     def _read(self, addr, n):
         if not (self.cc >> 16) & 3:                         # fixed source: repeat one data unit
