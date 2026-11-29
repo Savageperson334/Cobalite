@@ -1,9 +1,14 @@
 """Register-level peripheral models. Each model documents its evidence, semantics and limits, and traps on
 any register or behaviour it does not implement."""
 from .scs import SystemControl
-from .eefc import EEFC, FlashWindow, Fixture, ERASED_SIGNATURE
+from .eefc import EEFC, BootMemory, FlashWindow, Fixture, ERASED_SIGNATURE
 from .pmc import PMC
 from .wdt import WDT
 from .pio import PIO
+from .uart import UART, USART, E70UART
+from .afec import AFEC
+from .serial_bus import PWM, QSPI, SPI, SPIWithPDC, TWIHS
+from .tc import TC
+from .sdram import Matrix, SDRAMC, SDRAMWindow
 
-__all__ = ['SystemControl', 'EEFC', 'FlashWindow', 'Fixture', 'ERASED_SIGNATURE', 'PMC', 'WDT', 'PIO']
+__all__ = ['SystemControl', 'EEFC', 'BootMemory', 'FlashWindow', 'Fixture', 'ERASED_SIGNATURE', 'PMC', 'WDT', 'PIO', 'UART', 'USART', 'E70UART', 'AFEC', 'PWM', 'QSPI', 'SPI', 'SPIWithPDC', 'TWIHS', 'TC', 'Matrix', 'SDRAMC', 'SDRAMWindow']

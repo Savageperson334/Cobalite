@@ -34,11 +34,17 @@ class Asm:
     def cmp(self, rn, imm):
         self.raw(0x2800 | rn << 8 | imm)
 
+    @staticmethod
+    def _imm(off):
+        if off % 4 or not 0 <= off <= 124:
+            raise ValueError(f'16-bit LDR/STR immediate offset {off:#x} out of range (0-124, multiple of 4)')
+        return off // 4
+
     def str(self, rt, rn, off=0):
-        self.raw(0x6000 | (off // 4) << 6 | rn << 3 | rt)
+        self.raw(0x6000 | self._imm(off) << 6 | rn << 3 | rt)
 
     def ldr(self, rt, rn, off=0):
-        self.raw(0x6800 | (off // 4) << 6 | rn << 3 | rt)
+        self.raw(0x6800 | self._imm(off) << 6 | rn << 3 | rt)
 
     def ldr_const(self, rd, value):
         idx = len(self.pool)
@@ -62,6 +68,7 @@ class Asm:
             else:
                 addr += 2
         L['__pool'] = (addr + 3) & ~3
+        self.labels = L
         out, addr = bytearray(), self.base
         for kind, v in self.items:
             if kind == 'op':
@@ -73,9 +80,13 @@ class Asm:
         return bytes(out)
 
 
-def image(role, code: bytes, packets: int | None = None) -> bytes:
-    """Vector table (SP, reset -> code at +0x40) followed by code, padded to whole 128-byte packets."""
-    body = struct.pack('<II', SRAM[role] + 0x1000, (BASE + 0x40) | 1) + b'\x00' * 0x38 + code
+def image(role, code: bytes, packets: int | None = None, vectors: dict | None = None, code_offset: int = 0x40) -> bytes:
+    """Vector table (SP, reset -> code at +code_offset, optional {exception number: address}) followed by
+    code, padded to whole 128-byte packets."""
+    table = [SRAM[role] + 0x1000, (BASE + code_offset) | 1] + [0] * (code_offset // 4 - 2)
+    for exc, address in (vectors or {}).items():
+        table[exc] = address | 1
+    body = struct.pack('<%dI' % len(table), *table) + code
     n = packets or -(-len(body) // 128)
     return body + b'\x00' * (n * 128 - len(body))
 

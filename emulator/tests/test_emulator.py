@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import tempfile
 import unittest
@@ -28,8 +29,9 @@ CODE = BASE + 0x40
 STOCK = ROOT / 'stock'
 
 
-def build(role, asm: Asm, tmp: pathlib.Path, **kw):
-    img = image(role, asm.assemble())
+def build(role, asm: Asm, tmp: pathlib.Path, vectors=None, code_offset=0x40, **kw):
+    code = asm.assemble()
+    img = image(role, code, vectors={k: asm.labels[v] for k, v in (vectors or {}).items()}, code_offset=code_offset)
     raw = container(role, img, **kw)
     path = tmp / f'{role}.syx'
     path.write_bytes(raw)
@@ -45,8 +47,8 @@ class EmulatorTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def machine(self, asm, role='panel', mode='h3', **kw):
-        path, manifest, _ = build(role, asm, self.tmp)
+    def machine(self, asm, role='panel', mode='h3', vectors=None, code_offset=0x40, **kw):
+        path, manifest, _ = build(role, asm, self.tmp, vectors=vectors, code_offset=code_offset)
         return Machine(load(path, manifest), mode, **kw)
 
     # Image loading ---------------------------------------------------------------------------------
@@ -213,17 +215,6 @@ class EmulatorTests(unittest.TestCase):
         wdt = next(x for x in m.models if x.NAME == 'WDT')
         self.assertEqual((wdt.mr, wdt.ignored_mr_writes), (0x8000, 1), 'WDT_MR is write-once')
 
-    def test_systick_exception_is_reported_not_faked(self):
-        a = Asm(CODE); a.ldr_const(0, 0xE000E010)
-        a.movs(1, 99); a.str(1, 0, 4)                              # RVR = 99
-        a.movs(1, 0); a.str(1, 0, 8)                               # CVR = 0
-        a.movs(1, 7); a.str(1, 0, 0)                               # CSR: ENABLE | TICKINT | CLKSOURCE
-        a.label('x'); a.b('x')
-        m = self.machine(a)
-        r = m.run(1000)
-        self.assertIn('SysTick exception due', r['reason'])
-        self.assertEqual(m.report(r, 1000)['instructions_completed'], 7 + 100, 'enabled with CVR 0: RVR + 1 ticks')
-
     def test_systick_countflag_without_interrupt(self):
         a = Asm(CODE); a.ldr_const(0, 0xE000E010)
         a.movs(1, 9); a.str(1, 0, 4); a.movs(1, 0); a.str(1, 0, 8); a.movs(1, 5); a.str(1, 0, 0)
@@ -268,17 +259,45 @@ class StockImageTests(unittest.TestCase):
                     r = compare(img, mode)
                     self.assertTrue(r['match'], r['differences'])
 
-    def test_h3_models_reach_recorded_stops(self):
+    def _check_stops(self, filename, board):
         from emulator.image import load_folder
-        doc = json.loads((ROOT / 'research' / 'cobalt8-2.1-h3-stops.json').read_text(encoding='utf-8'))
-        for role, img in load_folder(STOCK).items():
-            want = doc['roles'][role]
-            with self.subTest(role=role):
-                m = Machine(img, 'h3')
+        doc = json.loads((ROOT / 'research' / filename).read_text(encoding='utf-8'))
+        images = load_folder(STOCK)
+        for label, want in doc['roles'].items():
+            role, _, inst = label.partition(' ')
+            with self.subTest(role=label):
+                m = Machine(images[role], 'h3', board=board, slave_instance=inst or 'A')
                 r = m.run(doc['instruction_limit'])
                 rep = m.report(r, doc['instruction_limit'])
                 self.assertEqual((rep['instructions_completed'], rep['stop_pc'], rep['reason']),
                                  (want['instructions_completed'], want['stop_pc'], want['reason']))
+
+    def test_h3_models_reach_recorded_stops(self):
+        self._check_stops('cobalt8-2.1-h3-stops.json', 'strict')
+
+    @unittest.skipUnless(os.environ.get('COBALITE_STOCK_TESTS') == 'full', 'set COBALITE_STOCK_TESTS=full (about a minute)')
+    def test_h3_assumed_board_reaches_recorded_stops(self):
+        self._check_stops('cobalt8-2.1-h3-stops-assumed.json', 'assumed')
+
+    def test_panel_draws_its_own_screens(self):
+        """The stock panel firmware's OLED output, decoded from its SPI traffic, compared by pixel hash."""
+        from emulator.display import OLED
+        from emulator.image import load_folder
+        from emulator.peripherals import ERASED_SIGNATURE
+        cases = [(ERASED_SIGNATURE, 551, '714d984302a1be01', b'')]     # "ERROR: Incorrect Firmware ..."
+        if os.environ.get('COBALITE_STOCK_TESTS') == 'full':           # "BOOT ERROR! Please reboot..."
+            cases.append((Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'), 337,
+                          '6573a1656a56e2cd', bytes.fromhex('0304f0010100')))
+        panel = load_folder(STOCK)['panel']
+        for sig, lit, digest, uart1 in cases:
+            with self.subTest(signature=sig.label):
+                m = Machine(panel, 'h3', sig, board='assumed')
+                m.run(12_000_000)
+                frames = OLED().feed(m.spi.tx).distinct_frames()
+                px = frames[-1][1]
+                self.assertEqual(sum(map(sum, px)), lit)
+                self.assertEqual(hashlib.sha256(bytes(p for row in px for p in row)).hexdigest()[:16], digest)
+                self.assertEqual(bytes(m.uarts['UART1'].tx), uart1)
 
 
 if __name__ == '__main__':

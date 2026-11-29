@@ -12,12 +12,16 @@ operations (0xE000EF50-0xE000EF78) are accepted and counted as no-ops: the emula
 is always coherent, which hides any cache-maintenance bug in the firmware.
 
 SysTick (h3 mode): SYST_CSR/RVR/CVR/CALIB. Virtual time is one processor cycle per emulated instruction, an
-approximation, not a cycle-accurate count. When the counter wraps with TICKINT set, the run stops with a
-"SysTick exception due" trap, because exception entry is not modelled yet.
+approximation, not a cycle-accurate count. Each count-to-zero with TICKINT set pends the SysTick exception
+in emulator/exceptions.py.
+
+Interrupt control (h3 mode): ICSR (VECTACTIVE, VECTPENDING, ISRPENDING, PendSV/SysTick set/clear), AIRCR
+(VECTKEY-protected; PRIGROUP stored; SYSRESETREQ and VECTCLRACTIVE trap), SCR and CCR are served from the
+exception model's state.
 
 Priorities and NVIC (h3 mode): SHPR1-3 (0xE000ED18-0xE000ED23) and NVIC_IPR (0xE000E400-0xE000E4EF) are
-byte-addressable storage; NVIC_ISER/ICER, ISPR/ICPR (0xE000E100-0xE000E2BF) keep enable and pending bits.
-Nothing is delivered: an interrupt that becomes both enabled and pending stops the run.
+byte-addressable; unimplemented low priority bits read as zero. NVIC_ISER/ICER keep enables; ISPR/ICPR set
+and clear pending state in the exception model, which delivers interrupts.
 
 The MPU (h3 mode) stores its configuration (TYPE/CTRL/RNR/RBAR/RASR) per region, including the RBAR
 VALID/REGION shortcut, but does not enforce protection: Unicorn does not model the MPU. Region counts come
@@ -44,6 +48,8 @@ SYST_CSR, SYST_RVR, SYST_CVR, SYST_CALIB = 0x010, 0x014, 0x018, 0x01C
 SHPR_START, SHPR_END = 0xD18, 0xD24
 IPR_START, IPR_END = 0x400, 0x4F0
 ISER, ICER, ISPR, ICPR = 0x100, 0x180, 0x200, 0x280
+ICSR, AIRCR = 0xD04, 0xD0C
+SCR = (0xD10, ('SCR', 0x00000000, 0x00000016))
 
 
 class SystemControl(Peripheral):
@@ -53,16 +59,19 @@ class SystemControl(Peripheral):
     EVIDENCE = 'ARMv7-M ARM B3.2/B3.5; registers limited to those observed in Cobalt 2.1 startup traces.'
 
     def __init__(self, machine=None, registers=(VTOR, CPACR), mpu_regions: int = 0, m7_caches: bool = False,
-                 systick: bool = False):
+                 systick: bool = False, prio_bits: int = 8):
         super().__init__(machine)
-        registers = tuple(registers) + ((CCR,) if m7_caches else ())
+        registers = tuple(registers) + ((CCR, SCR) if systick else ())
+        self.prio_mask = (0xFF << (8 - prio_bits)) & 0xFF
+        self.exc = None                         # ExceptionModel, attached by the machine in h3 mode
+        self._syst_cb = None
         self.m7_caches, self.cache_ops, self.csselr = m7_caches, {}, 0
         self.systick = systick
         self.syst_csr, self.syst_rvr, self.syst_start, self.syst_cvr_base, self.syst_last_read = 0, 0, 0, 0, 0
         self.defs = dict(registers)
         self.values = {off: d[1] for off, d in self.defs.items()}
         self.nvic = systick                     # NVIC/priority storage is enabled together with SysTick (h3)
-        self.priority = bytearray(IPR_END)      # indexed by SCS offset for SHPR and IPR bytes
+        self.priority = bytearray(SHPR_END)     # indexed by SCS offset: IPR bytes at 0x400.., SHPR at 0xD18..
         self.irq_enabled = [0] * 8
         self.irq_pending = [0] * 8
         self.mpu_regions = mpu_regions
@@ -96,20 +105,47 @@ class SystemControl(Peripheral):
         elapsed, first = t - self.syst_start, self._syst_first()
         return 0 if elapsed < first else 1 + (elapsed - first) // (self.syst_rvr + 1)
 
+    @property
+    def ccr(self):
+        return self.values.get(0xD14, 0x200)
+
     def _syst_schedule(self):
         cpu = self.machine.cpu if self.machine else None
         if cpu is None:
             return
+        if self._syst_cb is not None:
+            cpu.cancel(self._syst_cb)
+            self._syst_cb = None
         if self.syst_csr & 0b11 == 0b11 and self.syst_rvr:
-            cpu.schedule(self.syst_start + self._syst_first(), 'SysTick exception due (TICKINT set); '
-                         'exception entry is not modelled')
-        else:
-            cpu.schedule(None, None)
+            def wrap():
+                if self.exc is None:
+                    from ..bus import Trap
+                    raise Trap('SysTick exception due; exceptions are not modelled in this mode', cpu.pc)
+                self.exc.pend(15)
+                cpu.at(cpu.count + self.syst_rvr + 1, wrap)
+            self._syst_cb = wrap
+            cpu.at(self.syst_start + self._syst_first(), wrap)
 
     def _bytes(self, offset, size):
         return (SHPR_START <= offset and offset + size <= SHPR_END) or (IPR_START <= offset and offset + size <= IPR_END)
 
+    def _icsr(self):
+        exc = self.exc
+        active = exc.active[-1] if exc and exc.active else 0
+        best = exc.best_pending() if exc else None
+        value = active | ((best or 0) << 12)
+        if exc:
+            value |= (len(exc.active) <= 1) << 11
+            value |= bool(any(e >= 16 for e in exc.pending)) << 22
+            value |= (15 in exc.pending) << 26
+            value |= (14 in exc.pending) << 28
+        return value
+
     def read(self, offset, size):
+        if self.nvic and size == 4 and offset == ICSR:
+            return self._icsr()
+        if self.nvic and size == 4 and offset == AIRCR:
+            return 0xFA050000 | ((self.exc.prigroup if self.exc else 0) << 8)
         if self.nvic and self._bytes(offset, size):
             return int.from_bytes(self.priority[offset:offset + size], 'little')
         if self.nvic and size == 4 and ISER <= offset < ICPR + 0x20:
@@ -155,8 +191,30 @@ class SystemControl(Peripheral):
         return None
 
     def write(self, offset, size, value):
+        from ..bus import Trap
+        if self.nvic and size == 4 and offset == ICSR:
+            if value & (1 << 31):
+                raise Trap('NMIPENDSET written; NMI is not modelled', self.machine.bus.pc)
+            for setbit, clrbit, exc in ((28, 27, 14), (26, 25, 15)):
+                if value & (1 << setbit):
+                    self.exc.pend(exc)
+                if value & (1 << clrbit):
+                    self.exc.unpend(exc)
+            return True
+        if self.nvic and size == 4 and offset == AIRCR:
+            if value >> 16 != 0x05FA:
+                return True                      # writes without VECTKEY are ignored (ARMv7-M B3.2.6)
+            if value & 0x4:
+                raise Trap('SYSRESETREQ: firmware requested a system reset', self.machine.bus.pc)
+            if value & 0x3:
+                raise Trap('VECTRESET/VECTCLRACTIVE written; not modelled', self.machine.bus.pc)
+            self.exc.prigroup = (value >> 8) & 7
+            return True
         if self.nvic and self._bytes(offset, size):
-            self.priority[offset:offset + size] = value.to_bytes(size, 'little')
+            masked = bytes(b & self.prio_mask for b in value.to_bytes(size, 'little'))
+            self.priority[offset:offset + size] = masked
+            if self.exc:
+                self.machine.cpu.boundary_soon()
             return True
         if self.nvic and size == 4 and ISER <= offset < ICPR + 0x20:
             bank = (offset & 0x7F) // 4
@@ -164,17 +222,13 @@ class SystemControl(Peripheral):
                 return False
             if offset < ICER:
                 self.irq_enabled[bank] |= value
+                self.machine.cpu.boundary_soon()
             elif offset < ISPR:
                 self.irq_enabled[bank] &= ~value
-            elif offset < ICPR:
-                self.irq_pending[bank] |= value
             else:
-                self.irq_pending[bank] &= ~value
-            live = self.irq_enabled[bank] & self.irq_pending[bank]
-            if live:
-                from ..bus import Trap
-                irq = bank * 32 + (live & -live).bit_length() - 1
-                raise Trap(f'IRQ {irq} enabled and pending; interrupt delivery is not modelled', self.machine.bus.pc)
+                for bit in range(32):
+                    if value >> bit & 1:
+                        (self.exc.pend if offset < ICPR else self.exc.unpend)(16 + bank * 32 + bit)
             return True
         if size != 4:
             return False
@@ -183,8 +237,8 @@ class SystemControl(Peripheral):
             return True
         if self.systick:
             if offset == SYST_CSR:
-                if value & 0b100 == 0:
-                    return False                 # external reference clock source: not modelled
+                if value & 0b101 == 0b001:
+                    return False                 # enabling with the external reference clock: not modelled
                 if value & 1 and not self.syst_csr & 1:
                     self.syst_start = self.syst_last_read = self._now()
                 self.syst_csr = value & 0b111

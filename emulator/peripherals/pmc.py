@@ -107,9 +107,29 @@ class PMC(Peripheral):
                 return True
         return False
 
+    def mck_hz(self, crystal_hz=12_000_000):
+        """Master clock implied by the configuration, assuming the crystal frequency (12 MHz is inferred)."""
+        mckr, pllar = self.reg[MCKR], self.reg[PLLAR]
+        css = mckr & 3
+        if css == 1:      # main clock: crystal if MOSCSEL, else the RC oscillator selected by MOSCRCF
+            src = crystal_hz if self.reg[MOR] & (1 << 24) else {0: 4e6, 1: 8e6, 2: 12e6}.get((self.reg[MOR] >> 4) & 7)
+            if src is None:
+                return None
+        elif css == 2:
+            mula, diva = (pllar >> 16) & 0x7FF, pllar & 0xFF
+            if not (mula and diva):
+                return None
+            src = crystal_hz * (mula + 1) / diva
+        else:
+            return None
+        pres = (mckr >> 4) & 7
+        div = 3 if pres == 7 else 1 << pres
+        mdiv = {0: 1, 1: 2, 2: 4, 3: 3}[(mckr >> 8) & 3] if self.has_pcr else 1
+        return src / div / mdiv
+
     def describe(self):
         d = super().describe()
         d.update(base=f'{self.BASE:#010x}', ckgr_mor=f'{self.reg[MOR]:#x}', ckgr_pllar=f'{self.reg[PLLAR]:#x}',
-                 pmc_mckr=f'{self.reg[MCKR]:#x}', pcsr0=f'{self.reg[PCSR0]:#x}', pcsr1=f'{self.reg[PCSR1]:#x}',
+                 pmc_mckr=f'{self.reg[MCKR]:#x}', mck_hz_if_12mhz_crystal=self.mck_hz(), pcsr0=f'{self.reg[PCSR0]:#x}', pcsr1=f'{self.reg[PCSR1]:#x}',
                  ignored_mor_writes=self.ignored_writes)
         return d

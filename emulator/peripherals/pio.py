@@ -8,8 +8,8 @@ Semantics: enable/disable/status register triplets (PER/PDR/PSR, OER/ODR/OSR, pu
 multi-drive, output-write, additional interrupt modes, Schmitt) are bit-set/bit-clear storage. SODR/CODR and
 ODSR (when OWSR allows) drive the output latch. ABCDSR1/2 store the peripheral function per pin.
 PIO_PDSR returns the output latch for pins configured as PIO outputs. The level of any other pin depends on
-board wiring that is not modelled, so reading PDSR while such a pin is sampled traps, naming the pins,
-unless a board model has supplied levels with set_input(). No edges are generated, so ISR reads as 0.
+board wiring: it comes from set_input() or the board profile (emulator/board.py); if neither knows it, reading
+PDSR traps, naming the pins. No edges are generated, so ISR reads as 0.
 Reset values for PSR/PUSR are pin-dependent in the datasheet; all pins are taken as PIO-controlled with
 pull-ups enabled, which matches the documented default for most lines.
 """
@@ -53,13 +53,18 @@ class PIO(Peripheral):
         driven = self.status['PSR'] & self.status['OSR']
         value = self.odsr & driven
         unknown = []
+        board = getattr(self.machine, 'board', None) if self.machine else None
         for pin in range(32):
             if driven >> pin & 1:
                 continue
             if pin in self.levels:
                 value |= self.levels[pin] << pin
-            else:
+                continue
+            level = board.pin('ABCDE'[self.index], pin, not self.pusr >> pin & 1) if board else None
+            if level is None:
                 unknown.append(pin)
+            else:
+                value |= level << pin
         if unknown:
             names = ', '.join(f'P{"ABCDE"[self.index]}{p}' for p in unknown[:8]) + (' ...' if len(unknown) > 8 else '')
             raise Trap(f'{self.NAME} PIO_PDSR read: level of undriven pins depends on unmodelled board wiring ({names})',
