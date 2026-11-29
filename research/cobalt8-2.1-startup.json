@@ -1,0 +1,86 @@
+{
+  "format": "cobalite-startup-baseline-v1",
+  "version_label": "2.1 (user-supplied Cobalt8 update set)",
+  "base": "0x410000",
+  "method": "Partial Thumb interpreter, strict and optional VTOR/CPACR storage model. No peripheral simulation, no full boot, no audio. Hashes pin inputs, not authenticity or hardware safety.",
+  "images": [
+    {
+      "role": "panel",
+      "file": "Cobalt8_panel_2-1.syx",
+      "container_bytes": 320159,
+      "image_bytes": 245376,
+      "container_sha256": "09704a432236876b4e188bab43602fd3d57242b2a91f95b8f36d6aaf9303b6fc",
+      "image_sha256": "2bf96abfc7114188416900ede3102a58eae56385d034258c68919a68040bce7a",
+      "sp": "0x20010688",
+      "reset": "0x4151e9",
+      "strict": {
+        "instructions_completed": 45371,
+        "stop_pc": "0x415238",
+        "reason": "unmodeled write at 0xe000ed08 (4 bytes, value 0x410000)"
+      },
+      "scb": {
+        "instructions_completed": 45469,
+        "stop_pc": "0x4153be",
+        "reason": "unmodeled write at 0x400e0a00 (4 bytes, value 0x4000500)"
+      },
+      "prior_memory_checks": {
+        "data_bytes": 16616,
+        "bss_bytes": 38304,
+        "data_copy_verified": true,
+        "bss_zero_verified": true
+      }
+    },
+    {
+      "role": "master",
+      "file": "Cobalt8_master_2-1.syx",
+      "container_bytes": 546945,
+      "image_bytes": 419200,
+      "container_sha256": "2725ff1d8c4a0b837419ee50bcf32d3a020e5a8feb233add3936a9ad063744ec",
+      "image_sha256": "916b66a848e74231465d85e16077d330ef28dc26decfa1f68a8be8ebaa88115f",
+      "sp": "0x2044e490",
+      "reset": "0x4102f5",
+      "strict": {
+        "instructions_completed": 236637,
+        "stop_pc": "0x410346",
+        "reason": "unmodeled write at 0xe000ed08 (4 bytes, value 0x410000)"
+      },
+      "scb": {
+        "instructions_completed": 236716,
+        "stop_pc": "0x4104ae",
+        "reason": "unmodeled write at 0x400e0c00 (4 bytes, value 0x4000600)"
+      },
+      "prior_memory_checks": {
+        "data_bytes": 9056,
+        "bss_bytes": 303404,
+        "data_copy_verified": true,
+        "bss_zero_verified": true
+      }
+    },
+    {
+      "role": "slave",
+      "file": "Cobalt8_slave_2-1.syx",
+      "container_bytes": 383118,
+      "image_bytes": 293632,
+      "container_sha256": "5d6f89edd481aa0ea0b6ab947f4fc778583eb4db4e424733272950be8d46a58a",
+      "image_sha256": "cebc71da42281624cdaeab2efb7a2eb1e05ca4f6349b48a0da8582ac5676b915",
+      "sp": "0x2040fb70",
+      "reset": "0x4101cd",
+      "strict": {
+        "instructions_completed": 42966,
+        "stop_pc": "0x41021c",
+        "reason": "unmodeled write at 0xe000ed08 (4 bytes, value 0x410000)"
+      },
+      "scb": {
+        "instructions_completed": 43044,
+        "stop_pc": "0x41035a",
+        "reason": "unmodeled write at 0x400e0c00 (4 bytes, value 0x4000600)"
+      },
+      "prior_memory_checks": {
+        "data_bytes": 3252,
+        "bss_bytes": 52916,
+        "data_copy_verified": true,
+        "bss_zero_verified": true
+      }
+    }
+  ]
+}
