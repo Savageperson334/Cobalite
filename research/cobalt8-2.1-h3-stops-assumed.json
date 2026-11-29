@@ -37,9 +37,9 @@
     },
     "master": {
       "image_sha256": "916b66a848e74231465d85e16077d330ef28dc26decfa1f68a8be8ebaa88115f",
-      "instructions_completed": 16476078,
-      "stop_pc": "0x411f38",
-      "reason": "unmodeled read at 0x400780dc (4 bytes)",
+      "instructions_completed": 20000000,
+      "stop_pc": "0x443be0",
+      "reason": "instruction limit",
       "models": [
         "SCS",
         "EEFC",
@@ -61,6 +61,7 @@
         "SPI0",
         "SPI1",
         "QSPI",
+        "XDMAC",
         "MATRIX",
         "SDRAMC",
         "boot memory",
@@ -77,9 +78,9 @@
     },
     "slave A": {
       "image_sha256": "cebc71da42281624cdaeab2efb7a2eb1e05ca4f6349b48a0da8582ac5676b915",
-      "instructions_completed": 15742377,
-      "stop_pc": "0x410a0e",
-      "reason": "unmodeled read at 0x4007805c (4 bytes)",
+      "instructions_completed": 20000000,
+      "stop_pc": "0x44572a",
+      "reason": "instruction limit",
       "models": [
         "SCS",
         "EEFC",
@@ -101,6 +102,7 @@
         "SPI0",
         "SPI1",
         "QSPI",
+        "XDMAC",
         "MATRIX",
         "SDRAMC",
         "boot memory",
@@ -117,9 +119,9 @@
     },
     "slave B": {
       "image_sha256": "cebc71da42281624cdaeab2efb7a2eb1e05ca4f6349b48a0da8582ac5676b915",
-      "instructions_completed": 15742377,
-      "stop_pc": "0x410a0e",
-      "reason": "unmodeled read at 0x4007805c (4 bytes)",
+      "instructions_completed": 20000000,
+      "stop_pc": "0x44572a",
+      "reason": "instruction limit",
       "models": [
         "SCS",
         "EEFC",
@@ -141,6 +143,7 @@
         "SPI0",
         "SPI1",
         "QSPI",
+        "XDMAC",
         "MATRIX",
         "SDRAMC",
         "boot memory",

@@ -13,7 +13,7 @@ from .bus import Bus, Trap
 from .cpu import INTR_NAMES, UnicornCPU
 from .exceptions import ExceptionModel
 from . import board as boards
-from .peripherals import (AFEC, PWM, QSPI, SPI, TC, TWIHS, SPIWithPDC, E70UART, USART, EEFC, BootMemory, ERASED_SIGNATURE, PIO, PMC, SDRAMC, UART, WDT, FlashWindow, Matrix,
+from .peripherals import (AFEC, PWM, QSPI, SPI, TC, TWIHS, XDMAC, SPIWithPDC, E70UART, USART, EEFC, BootMemory, ERASED_SIGNATURE, PIO, PMC, SDRAMC, UART, WDT, FlashWindow, Matrix,
                           SDRAMWindow, SystemControl)
 from .peripherals.scs import CPACR, SHCSR, VTOR
 
@@ -75,6 +75,19 @@ class Machine:
                 for name, base, pid in (('SPI0', 0x40008000, 21), ('SPI1', 0x40058000, 42)):
                     self.models.append(self.bus.attach(SPI(self, name, base, pid)))
                 self.models.append(self.bus.attach(QSPI(self)))
+                self.xdmac = self.bus.attach(XDMAC(self))
+                self.models.append(self.xdmac)
+                # XDMAC peripheral request numbers (SAM E70 datasheet): TX, RX per port.
+                self.dma_targets = {}
+                for name, tx in (('USART0', 7), ('USART1', 9), ('USART2', 11), ('UART0', 20), ('UART1', 22),
+                                 ('UART2', 24), ('UART3', 26), ('UART4', 28)):
+                    port = self.uarts[name]
+                    port.dma_tx_id, port.dma_rx_id = tx, tx + 1
+                    self.dma_targets[tx], self.dma_targets[tx + 1] = port, port
+                for spi in (m for m in self.models if isinstance(m, SPI)):
+                    tx = 1 if spi.NAME == 'SPI0' else 3
+                    spi.dma_tx_id, spi.dma_rx_id = tx, tx + 1
+                    self.dma_targets[tx], self.dma_targets[tx + 1] = spi, spi
                 self.matrix = self.bus.attach(Matrix(self))
                 self.sdramc = self.bus.attach(SDRAMC(self, self.matrix))
                 self.bus.attach(SDRAMWindow(self, self.sdramc))

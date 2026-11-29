@@ -10,6 +10,9 @@ Nothing about the Cobalt8M circuit board is verified. Two profiles exist:
              peripheral, such as a memory bus, usually fall in this group). A weak guess; listed per pin.
            * ANALOG_MIDSCALE: every enabled ADC channel converts to mid-scale (0x800 of 12 bits), as if
              potentiometers and the joystick were centred. Unknown which channels are which control.
+           * I2C_PULLUP: on the M7 roles, PA3/PA4 (TWD0/TWCK0, SAM E70 pin multiplexing) read 1 when not
+             driven low. An I2C bus needs external pull-up resistors to work at all; the master's "I2C Sync Test"
+             (a bus-recovery routine that pulses PA4 and reads PA3) depends on it.
            * MISO_IDLE_HIGH: SPI receive data reads 0xFF, as from a released data line.
            * SLAVE_STRAP: the slave firmware reads PC11 once at start-up (inverted, stored at 0x20400D4C), which
              is very likely its slave index. Slave instance A is given PC11 = 1 (pull-up default, index 0) and
@@ -24,6 +27,7 @@ from dataclasses import dataclass, field
 ASSUMPTIONS = {
     'PULLUP_HIGH': 'input with internal pull-up enabled and no known driver reads 1',
     'FLOAT_LOW': 'input with no pull-up and no known driver reads 0',
+    'I2C_PULLUP': 'TWIHS0 bus lines PA3/PA4 have the external pull-ups an I2C bus requires',
     'MISO_IDLE_HIGH': 'SPI receive data reads 0xFF (no device driving MISO)',
     'ANALOG_MIDSCALE': 'ADC channels convert to mid-scale 0x800 (controls centred)',
     'SLAVE_STRAP': 'slave index strap PC11: instance A = 1, instance B = 0',
@@ -81,4 +85,7 @@ def make(profile: str, role: str, slave_instance: str = 'A') -> Board:
               pullup_high=True, analog_default=0x800, float_low=True)
     if role == 'slave':
         b.pins[('C', 11)] = (1 if slave_instance == 'A' else 0, 'SLAVE_STRAP')
+    if role in ('master', 'slave'):
+        b.pins[('A', 3)] = (1, 'I2C_PULLUP')
+        b.pins[('A', 4)] = (1, 'I2C_PULLUP')
     return b

@@ -205,11 +205,31 @@ class SPI(Peripheral):
         self.rdrf = False
         self.tx = []               # (chip select, value, output latches A-E)
         self.pdc = {o: 0 for o in range(0x100, 0x120, 4)}
+        self.rx_pending = 0
         self.pdc_rx = self.pdc_tx = False
 
     def _latches(self):
         pio = getattr(self.machine, 'pio', None) or []
         return tuple(p.odsr for p in pio)
+
+    dma_tx_id = dma_rx_id = None
+
+    def dma_tx(self, data: bytes, width: int):
+        if not self.enabled:
+            raise Trap(f'{self.NAME}: DMA transmit while SPI is disabled', _pc(self.machine))
+        latches = self._latches()
+        for i in range(0, len(data), width):
+            v = int.from_bytes(data[i:i + width], 'little')
+            self.tx.append((self._pcs(v), v & 0xFFFF, latches))
+        self.rx_pending += len(data) // width
+        xd = getattr(self.machine, 'xdmac', None)
+        if xd is not None and self.dma_rx_id is not None:
+            xd.request(self.dma_rx_id)
+
+    def dma_rx(self, n: int) -> bytes:
+        k = min(n, self.rx_pending)
+        self.rx_pending -= k
+        return bytes(self._miso() for _ in range(k))
 
     def _miso(self):
         board = getattr(self.machine, 'board', None)

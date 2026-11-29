@@ -5,6 +5,7 @@
     python -m emulator status stock                 # where each role currently stops (h3 models)
     python -m emulator display stock --board assumed --signature research/fixtures/synthetic-cobalt8m-signature.json
                                                     # panel OLED frames drawn by the stock firmware
+    python -m emulator system stock --ms 120        # panel, master and two slaves linked on one clock
 
 `stock` is a folder holding your own official update files (see docs/EMULATOR_H2.md). Reports are written
 to the ignored cobalt_work/ folder and contain addresses, register values and MMIO metadata only - never
@@ -93,6 +94,31 @@ def cmd_run(a):
 STOPS = ROOT / 'research' / 'cobalt8-2.1-h3-stops.json'
 
 
+def cmd_system(a):
+    from .system import System
+    s = System(a.folder, board=a.board, signature=_signature(a), quantum_us=a.quantum_us)
+    t = time.perf_counter()
+    step = max(1.0, a.ms / 10)
+    done = 0.0
+    while done < a.ms and s.stopped is None:
+        s.run(min(step, a.ms - done))
+        done += step
+        d = s.describe()
+        print(f'{d["virtual_time_ms"]:8.1f} ms virtual ({time.perf_counter() - t:5.0f} s host)  ' +
+              '  '.join(f'{k} {v["instructions"]:,}' for k, v in d['processors'].items()))
+    d = s.describe()
+    if d['stopped']:
+        print(f'stopped: {d["stopped"]["processor"]} at {d["stopped"]["pc"]}: {d["stopped"]["reason"]}')
+    for link in d['links']:
+        print(f'{link["link"]}: ' + (', '.join(f'{t["t_us"] / 1000:.2f} ms {t["from"]}: {t["bytes"]}' for t in link['transfers'])
+                                    or 'no traffic'))
+    print('master console:\n  ' + d['master_console'].strip().replace('\n', '\n  '))
+    WORK.mkdir(parents=True, exist_ok=True)
+    (WORK / 'system.json').write_text(json.dumps(d, indent=2), encoding='utf-8')
+    print(f'report: {(WORK / "system.json").relative_to(ROOT)}')
+    return 0
+
+
 def cmd_display(a):
     from .display import OLED, png
     entry = load_manifest()['panel']
@@ -176,9 +202,16 @@ def main(argv=None):
     d.add_argument('--signature')
     d.add_argument('--board', choices=('strict', 'assumed'), default='assumed')
     d.add_argument('--keep', type=int, default=4, help='how many of the last distinct frames to save')
+    y = sub.add_parser('system', help='run panel, master and both slaves together with serial links')
+    y.add_argument('folder', nargs='?', default='stock')
+    y.add_argument('--ms', type=float, default=120.0, help='virtual milliseconds to run')
+    y.add_argument('--signature', help='user-signature fixture for the panel (default: erased)')
+    y.add_argument('--board', choices=('strict', 'assumed'), default='assumed')
+    y.add_argument('--quantum-us', type=float, default=10.0)
     a = p.parse_args(argv)
     try:
-        return {'verify': cmd_verify, 'run': cmd_run, 'status': cmd_status, 'display': cmd_display}[a.cmd](a)
+        return {'verify': cmd_verify, 'run': cmd_run, 'status': cmd_status, 'display': cmd_display,
+                'system': cmd_system}[a.cmd](a)
     except (ImageError, FileNotFoundError, ValueError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2

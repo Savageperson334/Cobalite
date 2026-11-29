@@ -19,6 +19,8 @@ Put your own official update files in `stock/` (names in [docs/EMULATOR_H2.md](.
     python -m emulator status stock --board assumed      # labelled assumptions for board inputs
     python -m emulator display stock                     # panel OLED frames drawn by the stock firmware (PNG)
     python -m emulator display stock --signature research/fixtures/synthetic-cobalt8m-signature.json
+    python -m emulator system stock --ms 100 --signature research/fixtures/synthetic-cobalt8m-signature.json
+                                                         # all four processors linked; master console in the output
     python -m unittest discover -s emulator/tests -t .  # tests (also run by npm test)
 
 Modes: `strict` has no peripheral models, `scb` stores only VTOR and CPACR (both match the original interpreter's pinned runs), and `h3` uses every model implemented so far. `--signature fixture.json` supplies a user-signature fixture, which must be marked `"synthetic": true`. The default is the erased state.
@@ -35,7 +37,8 @@ Modes: `strict` has no peripheral models, `scb` stores only VTOR and CPACR (both
 - `bus.py`: MMIO dispatch and access ledger; unclaimed accesses trap
 - `board.py`: strict and assumed board-input profiles
 - `display.py`: SSD1306-family OLED decoder and dependency-free PNG writer
-- `peripherals/`: SCS (VTOR, CPACR, SHCSR, ICSR, AIRCR, MPU, M7 caches, SysTick, NVIC), EEFC, flash window and boot memory, PMC, WDT, PIO, UART/USART, AFEC, PWM, TC, SPI (with PDC), TWIHS, QSPI, MATRIX, SDRAMC
+- `system.py`: panel, master and two slaves on one virtual clock with serial links
+- `peripherals/`: SCS (VTOR, CPACR, SHCSR, ICSR, AIRCR, MPU, M7 caches, SysTick, NVIC), EEFC, flash window and boot memory, PMC, WDT, PIO, UART/USART, AFEC, PWM, TC, SPI (with PDC), TWIHS, QSPI, XDMAC, MATRIX, SDRAMC
 - `machine.py`: composes one processor for a mode
 - `differential.py`: comparison against `tools/cobalt_reset_trace.py`
 - `tests/`: synthetic fixtures (tiny assembler and container encoder) plus real-image checks that skip when `stock/` is empty
