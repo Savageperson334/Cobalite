@@ -21,13 +21,19 @@ Put your own official update files in `stock/` (names in [docs/EMULATOR_H2.md](.
     python -m emulator display stock --signature research/fixtures/synthetic-cobalt8m-signature.json
     python -m emulator system stock --ms 100 --signature research/fixtures/synthetic-cobalt8m-signature.json
                                                          # all four processors linked; master console in the output
+    python -m emulator system stock --ms 470 --signature research/fixtures/synthetic-cobalt8m-signature.json
+                                                         # through the master-slave SPI handshake ("DSP ready")
+    python tools/h3_pio_edge_experiment.py               # LABELLED EXPERIMENT: synthetic PD10/PA1 edges on the slaves
+    python tools/cobalite_patch.py verify oled-incorrect-firmware   # H4: version-gated text patch, emulator-verified
     python -m unittest discover -s emulator/tests -t .  # tests (also run by npm test)
 
 Modes: `strict` has no peripheral models, `scb` stores only VTOR and CPACR (both match the original interpreter's pinned runs), and `h3` uses every model implemented so far. `--signature fixture.json` supplies a user-signature fixture, which must be marked `"synthetic": true`. The default is the erased state.
 
 `--board strict` (default) stops whenever firmware reads an input whose level depends on the circuit board; `--board assumed` applies the labelled assumptions in `emulator/board.py` and lists every pin it assumed. `--slave-instance A|B` selects the slave index strap.
 
-`status --record` rewrites `research/cobalt8-2.1-h3-stops.json` (or `-assumed.json`). Do that deliberately when a new model moves a stop; the tests fail if a stop changes otherwise. `COBALITE_STOCK_TESTS=full` adds the slower real-image tests.
+`system --no-spi-links` leaves the master↔slave SPI links (`SPI_LINK_MAP`, a labelled assumption) unconnected.
+
+`status --record` rewrites `research/cobalt8-2.1-h3-stops.json` (or `-assumed.json`). Do that deliberately when a new model moves a stop; the tests fail if a stop changes otherwise. `COBALITE_STOCK_TESTS=full` adds the slower real-image tests; `COBALITE_STOCK_TESTS=system` runs the four-processor SPI handshake test (about 4 minutes).
 
 ## Layout
 
@@ -37,10 +43,12 @@ Modes: `strict` has no peripheral models, `scb` stores only VTOR and CPACR (both
 - `bus.py`: MMIO dispatch and access ledger; unclaimed accesses trap
 - `board.py`: strict and assumed board-input profiles
 - `display.py`: SSD1306-family OLED decoder and dependency-free PNG writer
-- `system.py`: panel, master and two slaves on one virtual clock with serial links
-- `peripherals/`: SCS (VTOR, CPACR, SHCSR, ICSR, AIRCR, MPU, M7 caches, SysTick, NVIC), EEFC, flash window and boot memory, PMC, WDT, PIO, UART/USART, AFEC, PWM, TC, SPI (with PDC), TWIHS, QSPI, XDMAC, MATRIX, SDRAMC
+- `system.py`: panel, master and two slaves on one virtual clock with serial and SPI links
+- `peripherals/`: SCS (VTOR, CPACR, SHCSR, ICSR, AIRCR, MPU, M7 caches, SysTick, NVIC), EEFC, flash window and boot memory, PMC, WDT, PIO (with input change interrupts), UART/USART, AFEC, PWM, TC, SPI/QSPI (`spi.py`: timed full-duplex master and slave mode, PDC), TWIHS, XDMAC (request-paced for SPI), MATRIX, SDRAMC
 - `machine.py`: composes one processor for a mode
 - `differential.py`: comparison against `tools/cobalt_reset_trace.py`
 - `tests/`: synthetic fixtures (tiny assembler and container encoder) plus real-image checks that skip when `stock/` is empty
+
+H4 patches: [research/H4-patching.md](../research/H4-patching.md). Patched files are written to `cobalt_work/h4/` and are for the emulator only.
 
 The original interpreter (`tools/cobalt_reset_trace.py`) and `tools/verify-stock-startup.py` are unchanged and remain the narrow reference.

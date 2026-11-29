@@ -283,13 +283,26 @@ class StockImageTests(unittest.TestCase):
     def test_linked_system_delivers_panel_handshake_to_master(self):
         from emulator.system import System
         s = System(STOCK, signature=Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'))
-        s.run(70)
+        s.run(75)        # timed SPI transfers delay the panel's display start-up; the handshake leaves at ~71 ms
         self.assertIsNone(s.stopped)
         panel_link = s.links[0]
         self.assertEqual([(src, data) for _, src, data in panel_link.log], [('panel', bytes.fromhex('0304f0010100'))])
         self.assertEqual(s.m['master'].exceptions.taken[16 + 46], 6, 'master UART4 took one interrupt per byte')
         self.assertTrue(s.m['master'].uarts['USART0'].tx.startswith(b'[COBALT8] DSP MASTER is initialising...'))
         self.assertNotIn(b'failed', bytes(s.m['master'].uarts['USART0'].tx))
+
+    @unittest.skipUnless(os.environ.get('COBALITE_STOCK_TESTS') == 'system', 'set COBALITE_STOCK_TESTS=system (about 4 minutes)')
+    def test_master_slave_spi_handshake_from_peripheral_semantics(self):
+        """No injected words: the first 0x5555 meets an empty slave shift register (0x0000, UNDES); the slave ISR
+        loads 0xFFF1; the master's next timed-out 0x5555 (201 ms later) clocks it out."""
+        from emulator.system import System
+        s = System(STOCK, signature=Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'))
+        s.run(460)
+        for link in s.spi_links:
+            self.assertEqual([(a, b) for _, a, b in link.log], [(0x5555, 0x0000), (0x5555, 0xFFF1)], link.name)
+        console = bytes(s.m['master'].uarts['USART0'].tx)
+        self.assertIn(b'Slave 0 responded DSP ready', console)
+        self.assertIn(b'Slave 1 responded DSP ready', console)
 
     def test_panel_draws_its_own_screens(self):
         """The stock panel firmware's OLED output, decoded from its SPI traffic, compared by pixel hash."""

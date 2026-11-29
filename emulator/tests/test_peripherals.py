@@ -197,16 +197,21 @@ class PeripheralTests(unittest.TestCase):
         a.ldr_const(0, 0x400E1400)                            # PIOD: PD0 reset, PD31 data/command
         a.ldr_const(1, 0x80000001); a.str(1, 0, 0x10); a.str(1, 0, 0x00)   # outputs
         a.ldr_const(1, 0x00000001); a.str(1, 0, 0x30)         # PD0 high (out of reset), PD31 low (command)
-        a.ldr_const(0, 0x40088000); a.movs(1, 1); a.str(1, 0)  # SPIEN
+        a.ldr_const(0, 0x40088000); a.movs(1, 0x11); a.str(1, 0, 4)  # MR: master, MODFDIS
+        a.ldr_const(1, 0x100); a.str(1, 0, 0x30)              # CSR0: SCBR 1
+        a.movs(1, 1); a.str(1, 0)                             # SPIEN
         a.ldr_const(3, 0x20000300); a.ldr_const(1, 0xB0A1AF00); a.str(1, 3)  # 00 AF A1 B0: col0, on, remap, page0
         a.ldr_const(1, 0x10C8); a.str(1, 3, 4)                # C8 10: COM reverse, col high 0
         a.ldr_const(4, 0x40088100)
         a.str(3, 4, 0x08); a.movs(1, 6); a.str(1, 4, 0x0C); a.ldr_const(1, 0x100); a.str(1, 4, 0x20)
+        a.ldr_const(0, 0x40088000); a.ldr_const(2, 0x200)                         # wait for TXEMPTY
+        a.label('w'); a.ldr(1, 0, 0x10); a.tst(1, 2); a.beq('w')
         a.ldr_const(0, 0x400E1400); a.ldr_const(1, 0x80000000); a.str(1, 0, 0x30)   # PD31 high: data
         a.ldr_const(0, 0x40088000); a.movs(1, 0x81); a.str(1, 0, 0x0C)              # one data byte: pixels 0 and 7
         a.label('x'); a.b('x')
         m = self.machine(a)
-        m.run(80)
+        m.run(4000)                                           # 7 frames x 8 bits x SCBR 1 at the 4 MHz RC clock
+        self.assertEqual(len(m.spi.tx), 7)
         oled = OLED().feed(m.spi.tx)
         self.assertTrue(oled.on)
         px = oled.pixels()

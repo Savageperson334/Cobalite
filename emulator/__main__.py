@@ -96,7 +96,7 @@ STOPS = ROOT / 'research' / 'cobalt8-2.1-h3-stops.json'
 
 def cmd_system(a):
     from .system import System
-    s = System(a.folder, board=a.board, signature=_signature(a), quantum_us=a.quantum_us)
+    s = System(a.folder, board=a.board, signature=_signature(a), quantum_us=a.quantum_us, spi_links=not a.no_spi_links)
     t = time.perf_counter()
     step = max(1.0, a.ms / 10)
     done = 0.0
@@ -112,6 +112,9 @@ def cmd_system(a):
     for link in d['links']:
         print(f'{link["link"]}: ' + (', '.join(f'{t["t_us"] / 1000:.2f} ms {t["from"]}: {t["bytes"]}' for t in link['transfers'])
                                     or 'no traffic'))
+    for link in d['spi_links']:
+        print(f'{link["link"]}: {link["frames"]} frames ' +
+              ', '.join(f'{f["mosi"]}->{f["miso"]}' for f in link['first_frames'][:8]))
     print('master console:\n  ' + d['master_console'].strip().replace('\n', '\n  '))
     WORK.mkdir(parents=True, exist_ok=True)
     (WORK / 'system.json').write_text(json.dumps(d, indent=2), encoding='utf-8')
@@ -208,6 +211,7 @@ def main(argv=None):
     y.add_argument('--signature', help='user-signature fixture for the panel (default: erased)')
     y.add_argument('--board', choices=('strict', 'assumed'), default='assumed')
     y.add_argument('--quantum-us', type=float, default=10.0)
+    y.add_argument('--no-spi-links', action='store_true', help='leave the master-slave SPI links unconnected')
     a = p.parse_args(argv)
     try:
         return {'verify': cmd_verify, 'run': cmd_run, 'status': cmd_status, 'display': cmd_display,
