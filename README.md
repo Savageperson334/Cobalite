@@ -11,7 +11,7 @@ An independent alternate-firmware project for the Modal Cobalt8M.
     npm run serve    # or: python3 -m http.server 8000 --directory prototype
     npm test         # every headless test suite (Node 18+)
 
-Open http://localhost:8000, turn the volume down and pick a build. The latest panel study is **[Front Panel H1](prototype/front-panel.html)** ([notes](docs/FRONT_PANEL_H1.md)), using Performance & Motion 0.9 audio. Everything runs in the browser. MIDI keyboards and clock can play it, but nothing here sends data or firmware to a Cobalt.
+Open http://localhost:8000, turn the volume down and pick a build. The latest panel study is **[Front Panel H1](prototype/front-panel.html)** ([notes](docs/FRONT_PANEL_H1.md)), using Performance & Motion 0.9 audio. The audition instrument runs in the browser. MIDI keyboards and clock can play it, but nothing here sends data or firmware to a Cobalt.
 
 ## Design principles
 
@@ -64,3 +64,7 @@ Design and engineering decisions remain provisional until validated by listening
 - **[tools/](tools/)**: `firmware-audit.cjs`, a read-only checker for your own stock Cobalt update files (`npm run audit -- panel.syx master.syx slave.syx`). It never sends MIDI or writes firmware. See [Hardware milestone H0](docs/HARDWARE_H0.md). `run-tests.cjs` runs every test suite.
 
 All tests are headless checks of DSP and event logic. Browser audio, listening quality, the physical panel and the hardware remain unverified.
+
+## Stock firmware emulation research (H2)
+
+Original Cobalt8 2.1 startup instructions have been executed in a limited Thumb interpreter; no full boot or stock audio yet. See [H2 research](docs/EMULATOR_H2.md) and [pinned results](research/cobalt8-2.1-startup.json). Place your own official firmware files in ignored `stock/`, then run `python tools/verify-stock-startup.py stock`. The verifier checks hashes and six startup traces. Firmware binaries are not included; see [Modal's EULA](https://modalelectronics.com/eula/).
