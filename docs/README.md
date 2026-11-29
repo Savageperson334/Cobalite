@@ -4,6 +4,8 @@ Working documents, not specifications. Newer build notes supersede older ones wh
 
 ## Start here
 
+- [EMULATOR_H2.md](EMULATOR_H2.md): original stock startup execution, pinned inputs, reproduction and next emulator gates.
+
 - [FRONT_PANEL_H1.md](FRONT_PANEL_H1.md): latest physical panel mock, event model and native input layer.
 
 - [INSTRUMENT.md](INSTRUMENT.md): what Cobalite should be and why; the core instrument design.
