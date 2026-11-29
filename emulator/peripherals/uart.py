@@ -110,10 +110,32 @@ class UART(Peripheral):
             self.rhr, self.rx_ready = self.rxq.popleft(), True
 
     def feed(self, data: bytes):
-        """Queue bytes arriving on RXD (tests, or a future link/MIDI model)."""
+        """Queue bytes arriving on RXD (tests, or a link/MIDI model)."""
         self.rxq.extend(data)
         self._pdc_rx()
+        xd = getattr(self.machine, 'xdmac', None) if self.machine else None
+        if xd is not None and self.dma_rx_id is not None:
+            xd.request(self.dma_rx_id)
         self.update_irq()
+
+    # XDMAC hooks (SAM E70 ports) -------------------------------------------------------------------
+    dma_tx_id = dma_rx_id = None
+
+    def dma_tx(self, data: bytes, width: int):
+        if not self.tx_on:
+            raise Trap(f'{self.NAME}: DMA transmit while the transmitter is disabled', self.machine.bus.pc)
+        self._send(data[::width] if width > 1 else data)
+
+    def dma_rx(self, n: int) -> bytes:
+        if not self.rx_on:
+            return b''
+        out = bytearray()
+        if self.rx_ready:
+            out.append(self.rhr)
+            self.rx_ready = False
+        while self.rxq and len(out) < n:
+            out.append(self.rxq.popleft())
+        return bytes(out)
 
     # Registers -------------------------------------------------------------------------------------
     def read(self, offset, size):

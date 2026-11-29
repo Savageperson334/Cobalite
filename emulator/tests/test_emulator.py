@@ -279,6 +279,18 @@ class StockImageTests(unittest.TestCase):
     def test_h3_assumed_board_reaches_recorded_stops(self):
         self._check_stops('cobalt8-2.1-h3-stops-assumed.json', 'assumed')
 
+    @unittest.skipUnless(os.environ.get('COBALITE_STOCK_TESTS') == 'full', 'set COBALITE_STOCK_TESTS=full (about 40 s)')
+    def test_linked_system_delivers_panel_handshake_to_master(self):
+        from emulator.system import System
+        s = System(STOCK, signature=Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'))
+        s.run(70)
+        self.assertIsNone(s.stopped)
+        panel_link = s.links[0]
+        self.assertEqual([(src, data) for _, src, data in panel_link.log], [('panel', bytes.fromhex('0304f0010100'))])
+        self.assertEqual(s.m['master'].exceptions.taken[16 + 46], 6, 'master UART4 took one interrupt per byte')
+        self.assertTrue(s.m['master'].uarts['USART0'].tx.startswith(b'[COBALT8] DSP MASTER is initialising...'))
+        self.assertNotIn(b'failed', bytes(s.m['master'].uarts['USART0'].tx))
+
     def test_panel_draws_its_own_screens(self):
         """The stock panel firmware's OLED output, decoded from its SPI traffic, compared by pixel hash."""
         from emulator.display import OLED

@@ -222,3 +222,68 @@ class PeripheralTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_UNICORN, 'Unicorn 2 not installed')
+class XDMACTests(unittest.TestCase):
+    X = 0x40078000
+    OFF = 0x200                       # 128-entry vector table: the XDMAC is IRQ 58 (vector 74)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = pathlib.Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def machine(self, a, vectors=None):
+        path, manifest, _ = build('master', a, self.tmp, vectors=vectors or {}, code_offset=self.OFF)
+        return Machine(load(path, manifest), 'h3')
+
+    def ch(self, a, n, reg):
+        """Load the address of channel n register `reg` into r0."""
+        a.ldr_const(0, self.X + 0x50 + 0x40 * n + reg)
+
+    def test_memory_to_memory_block_with_interrupt(self):
+        a = Asm(BASE + self.OFF)
+        a.ldr_const(6, 0xE000ED08); a.ldr_const(7, BASE); a.str(7, 6)
+        a.ldr_const(3, 0x20401000); a.ldr_const(1, 0x11223344); a.str(1, 3); a.ldr_const(1, 0x55667788); a.str(1, 3, 4)
+        self.ch(a, 1, 0x10); a.str(3, 0)                                        # CSA
+        self.ch(a, 1, 0x14); a.ldr_const(1, 0x20402000); a.str(1, 0)           # CDA
+        self.ch(a, 1, 0x20); a.movs(1, 2); a.str(1, 0)                          # CUBC = 2 words
+        self.ch(a, 1, 0x28); a.ldr_const(1, (2 << 11) | (1 << 16) | (1 << 18)); a.str(1, 0)   # mem2mem, word, incr
+        self.ch(a, 1, 0x00); a.movs(1, 1); a.str(1, 0)                          # CIE BIS
+        a.ldr_const(0, self.X + 0x0C); a.movs(1, 2); a.str(1, 0)               # GIE channel 1
+        a.ldr_const(0, 0xE000E100 + 4); a.ldr_const(1, 1 << (58 - 32)); a.str(1, 0)
+        a.ldr_const(0, self.X + 0x1C); a.movs(1, 2); a.str(1, 0)               # GE channel 1
+        a.label('x'); a.b('x')
+        a.label('isr'); self.ch(a, 1, 0x0C); a.ldr(5, 0); a.raw(BX_LR)          # read CIS
+        m = self.machine(a, {16 + 58: 'isr'})
+        m.run(200)
+        self.assertEqual(bytes(m.cpu.uc.mem_read(0x20402000, 8)), bytes.fromhex('4433221188776655'))
+        self.assertEqual(m.exceptions.taken[16 + 58], 1)
+        self.assertEqual(m.cpu.registers()['r5'] & 1, 1, 'BIS seen by the handler')
+        self.assertEqual(m.exceptions.lines[58], False, 'reading CIS cleared the line')
+
+    def test_linked_list_to_uart_and_waiting_channel(self):
+        a = Asm(BASE + self.OFF)
+        a.ldr_const(0, 0x400E0A00); a.movs(1, 0x40); a.str(1, 0)               # UART1 TXEN
+        a.ldr_const(3, 0x20401000); a.ldr_const(1, 0x6968); a.str(1, 3)         # "hi"
+        a.ldr_const(4, 0x20401100)                                              # descriptor (view 1)
+        a.movs(1, 0); a.str(1, 4)                                               # NDA = 0
+        a.ldr_const(1, (1 << 25) | 2); a.str(1, 4, 4)                           # UBC: NSEN, 2 bytes, NDE = 0
+        a.str(3, 4, 8); a.ldr_const(1, 0x400E0A1C); a.str(1, 4, 12)             # SA, DA = THR
+        self.ch(a, 0, 0x18); a.str(4, 0)                                        # CNDA
+        self.ch(a, 0, 0x1C); a.movs(1, 0x09); a.str(1, 0)                       # CNDC: NDE, view 1
+        self.ch(a, 0, 0x28); a.ldr_const(1, 1 | (1 << 4) | (1 << 16) | (22 << 24)); a.str(1, 0)   # UART1 TX
+        self.ch(a, 2, 0x28); a.ldr_const(1, 1 | (33 << 24)); a.str(1, 0)        # SSC RX: not modelled
+        a.ldr_const(0, self.X + 0x1C); a.movs(1, 5); a.str(1, 0)               # GE channels 0 and 2
+        a.label('x'); a.b('x')
+        m = self.machine(a)
+        m.run(100)
+        self.assertEqual(bytes(m.uarts['UART1'].tx), b'hi')
+        chans = {c['channel']: c for c in m.xdmac.describe()['channels']}
+        self.assertFalse(chans[0]['enabled'])
+        self.assertTrue(m.xdmac.ch[0].cis & 2, 'end of linked list')
+        self.assertTrue(chans[2]['enabled'])
+        self.assertEqual(chans[2]['waiting_for'], 'SSC RX')
