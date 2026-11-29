@@ -1,0 +1,2 @@
+# Emulator dependencies (pinned). Install with: python -m pip install -r emulator/requirements.txt
+unicorn==2.1.4
