@@ -68,3 +68,5 @@ All tests are headless checks of DSP and event logic. Browser audio, listening q
 ## Stock firmware emulation research (H2)
 
 Original Cobalt8 2.1 startup instructions have been executed in a limited Thumb interpreter; no full boot or stock audio yet. See [H2 research](docs/EMULATOR_H2.md) and [pinned results](research/cobalt8-2.1-startup.json). Place your own official firmware files in ignored `stock/`, then run `python tools/verify-stock-startup.py stock`. The verifier checks hashes and six startup traces. Firmware binaries are not included; see [Modal's EULA](https://modalelectronics.com/eula/).
+
+**Next development handoff:** [Claude's H3/H4 emulator implementation plan](docs/CLAUDE_EMULATOR_PLAN.md). First target: original panel boot/display output from the pinned stock firmware, then verified input and processor communication, followed by stock audio. No device flashing.
