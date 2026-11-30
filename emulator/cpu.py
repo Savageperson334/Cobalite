@@ -20,6 +20,7 @@ instruction twice (observed once in 56 million instructions on the panel image).
 """
 from __future__ import annotations
 
+import ctypes
 import heapq
 import re
 from collections import deque
@@ -66,7 +67,7 @@ class UnicornCPU:
         self.mmio = {}
         for base, size in mmio_windows:
             self.map_mmio(base, size)
-        uc.hook_add(UC_HOOK_CODE, self._code)
+        self._install_code_hook()
         uc.hook_add(UC_HOOK_MEM_INVALID, self._invalid)
         uc.hook_add(UC_HOOK_INTR, self._intr)
         # No UC_HOOK_MEM_WRITE: in Unicorn 2.1.4 a memory-write hook on a conditional store inside a Thumb IT
@@ -146,6 +147,14 @@ class UnicornCPU:
         self.at(self.count, lambda: None)
 
     # Hooks -------------------------------------------------------------------------------------------
+    hook_kind = 'python'
+
+    def _install_code_hook(self):
+        self.uc.hook_add(UC_HOOK_CODE, self._code)
+
+    def _after_emu(self):
+        pass
+
     def _code(self, uc, address, size, _):
         if self.stop_requested_at is not None:
             # Unicorn ignores emu_stop() inside a Thumb IT block: the instruction at which the stop was asked
@@ -257,6 +266,7 @@ class UnicornCPU:
             except UcError as exc:
                 if self.pending is None:
                     self._trap(Trap(f'cpu error: {exc}', self.pc))
+            self._after_emu()
             if self.pending is not None:
                 self.stop_requested_at = None
                 break
@@ -313,3 +323,132 @@ class UnicornCPU:
     def written_ranges(self, min_len: int = 1) -> list[tuple[int, int]]:
         return [(self.sram_base + m.start(), m.end() - m.start())
                 for m in re.finditer(rb'\x01+', bytes(self.sram_written)) if m.end() - m.start() >= min_len]
+
+
+class _LoopSet(set):
+    """delay_loops for NativeCPU: a set whose contents are mirrored into the native hook's state."""
+    def __init__(self, state):
+        super().__init__()
+        self._state = state
+
+    def _sync(self):
+        from .native import LOOPS_MAX
+        if len(self) > LOOPS_MAX:
+            raise ValueError(f'at most {LOOPS_MAX} explicit delay-loop addresses')
+        for i, a in enumerate(sorted(self)):
+            self._state.loops[i] = a
+        self._state.loop_count = len(self)
+
+    def add(self, a):
+        super().add(a)
+        self._sync()
+
+    def discard(self, a):
+        super().discard(a)
+        self._sync()
+
+    def clear(self):
+        super().clear()
+        self._sync()
+
+
+def _field(name, cast=int):
+    return property(lambda self: cast(getattr(self._st, name)), lambda self, v: setattr(self._st, name, v))
+
+
+def _optional(name, flag):
+    def get(self):
+        return getattr(self._st, name) if getattr(self._st, flag) else None
+
+    def put(self, v):
+        setattr(self._st, flag, 0 if v is None else 1)
+        if v is not None:
+            setattr(self._st, name, v)
+    return property(get, put)
+
+
+class NativeCPU(UnicornCPU):
+    """UnicornCPU whose per-instruction hook runs in C (emulator/native/fasthook.c). The counters the hook
+    maintains live in a shared structure; the properties below make them look like the plain attributes the
+    Python hook uses, so every other method is inherited unchanged. tests/test_native.py checks that both
+    produce identical counts, registers, stops and traces."""
+    hook_kind = 'native'
+
+    def __init__(self, image, bus, mmio_windows, fill: int = 0xA5, trace_len: int = 16):
+        from . import native
+        self._native = native.load()
+        if self._native is None:
+            raise RuntimeError(native.unavailable_reason())
+        self._st = native.HookState()
+        self._loops = _LoopSet(self._st)
+        bus.pc_state = self._st
+        super().__init__(image, bus, mmio_windows, fill, trace_len)
+
+    def _install_code_hook(self):
+        self._st.sram_base = self.sram_base
+        err = self._native.fasthook_install(self.uc._uch, ctypes.byref(self._st))
+        if err:
+            raise RuntimeError(f'native hook install failed (Unicorn error {err})')
+
+    def _after_emu(self):
+        if self._st.halt_hit:
+            self._st.halt_hit = 0
+            limit = self.limit_at is not None and self.count >= self.limit_at
+            due = self.next_at is not None and self.count >= self.next_at
+            self.stop = ('limit', None) if limit and not due else ('boundary', None)
+
+    count = _field('count')
+    pc = _field('pc')
+    delay_skipped = _field('delay_skipped')
+    delay_extra = _field('delay_extra')
+    delay_cycles = _field('delay_cycles', float)
+    _delay_frac = _field('delay_frac', float)
+    delay_in_ram = _field('delay_in_ram', bool)
+    halt_at = _optional('halt_at', 'has_halt')
+    stop_requested_at = _optional('stop_requested_at', 'stop_requested')
+    _last_hooked = _optional('last_hooked', 'has_last')
+
+    @property
+    def _delay_seen(self):
+        return (self._st.seen_addr, self._st.seen_n) if self._st.seen_valid else None
+
+    @_delay_seen.setter
+    def _delay_seen(self, v):
+        self._st.seen_valid = 0 if v is None else 1
+        if v is not None:
+            self._st.seen_addr, self._st.seen_n = v
+
+    @property
+    def delay_loops(self):
+        return self._loops
+
+    @delay_loops.setter
+    def delay_loops(self, v):
+        self._loops.clear()
+        for a in v:
+            self._loops.add(a)
+
+    @property
+    def trace(self):
+        st = self._st
+        n, length = st.trace_used, st.trace_len
+        return [st.trace[(st.trace_pos - n + i) % length] for i in range(n)] if length else []
+
+    @trace.setter
+    def trace(self, v):
+        from .native import TRACE_MAX
+        self._st.trace_len = min(getattr(v, 'maxlen', None) or 16, TRACE_MAX)
+        self._st.trace_pos = self._st.trace_used = 0
+
+
+HOOK = 'auto'          # 'auto': native when it can be built; 'python' or 'native' force one (tests)
+
+
+def make_cpu(image, bus, mmio_windows, fill: int = 0xA5, trace_len: int = 16):
+    """NativeCPU when the native hook can be built and loaded, otherwise the Python-hook UnicornCPU."""
+    from . import native
+    if HOOK == 'native':
+        return NativeCPU(image, bus, mmio_windows, fill, trace_len)
+    if HOOK == 'auto' and native.load() is not None:
+        return NativeCPU(image, bus, mmio_windows, fill, trace_len)
+    return UnicornCPU(image, bus, mmio_windows, fill, trace_len)

@@ -43,6 +43,8 @@ Busy-wait delays are charged at ASF's calibrated cost (5.932 cycles per loop ite
 
 The CPU loop does not install memory-write hooks: in Unicorn 2.1.4 such a hook corrupts execution after conditional stores in Thumb IT blocks (`tests/test_cpu_it.py`).
 
+**Speed.** The per-instruction bookkeeping (count, stop at the next event, delay calibration, last-PC trace) runs in C when a C compiler is available: `emulator/native/fasthook.c` is built on first use against the Unicorn library the Python binding ships, into `~/.cache/cobalite` (`COBALITE_CACHE`), never into the repository. It is the same logic as the Python hook in `cpu.py`, which stays as the reference and the fallback; `tests/test_native.py` runs both and requires identical counts, registers, stops, delay accounting and traces, on synthetic programs, on each stock image and on the linked system. `COBALITE_NATIVE=0` forces the Python hook; reports name the one in use (`instruction_hook`). Measured on a 2-core host: the first 500 ms of a normal boot of all four processors takes 26 s instead of 241 s (about 0.9 instead of 8 host minutes per virtual second), so a boot to "WholeSynthIsReady" takes about 3 minutes instead of 25.
+
 `status --record` rewrites `research/cobalt8-2.1-h3-stops.json` (or `-assumed.json`). Do that deliberately when a new model moves a stop; the tests fail if a stop changes otherwise. `COBALITE_STOCK_TESTS=full` adds the slower real-image tests; `COBALITE_STOCK_TESTS=system` runs the four-processor SPI handshake test (about 4 minutes).
 
 ## Layout

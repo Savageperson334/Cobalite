@@ -393,4 +393,18 @@ PA1's source, the content of audio samples, MIDI input, panel controls, I2C devi
 1. **Compare with real hardware.** Record the same patch and note from a real Cobalt8M and compare pitch, envelope and spectrum with the emulator's capture. Sweep notes to check tuning.
 2. **Find PA1's source** on the slaves (a timestamped input; the master does not drive it).
 3. **Panel inputs (H3.4)**: map the GPIO pins and ADC channels the panel main loop reads to physical controls; `board.pins_assumed` lists every pin read.
-4. **Speed.** A virtual second of all four processors costs about 8 minutes on the host. Most of that is the per-instruction code hook; batching instructions between events would help most.
+4. **Speed** (done, see below): the per-instruction hook now runs in C.
+
+## Native instruction hook
+
+Every executed instruction passes through a hook that keeps the emulator's clock. In Python that cost about 0.7 µs per instruction and was most of the run time. `emulator/native/fasthook.c` is the same hook in C (count, stop at the next event or limit, repeat the stop inside IT blocks, delay-loop calibration with CPython's float rounding, last-PC trace), built on first use with the system compiler against the Unicorn library the Python binding loaded, into a cache folder outside the repository. `NativeCPU` (in `cpu.py`) maps the hook's shared state onto the attributes the rest of the emulator already uses, so nothing else changed. Without a compiler, or with `COBALITE_NATIVE=0`, the Python hook is used as before.
+
+Equivalence is tested, not assumed (`emulator/tests/test_native.py`): IT-block stops at every position, delay loops of 1 to 123,457 iterations with three calibrations and four event schedules, explicit delay-loop addresses, traps, each stock image on both boards in uneven chunks (1.85 M cycles each), and the four-processor system for 15 ms with every link byte compared. All recorded stops and screen hashes are unchanged.
+
+| Run (2-core host) | Python hook | Native hook |
+| --- | --- | --- |
+| First 500 ms of a normal boot, four processors | 241 s | 26 s |
+| Host minutes per virtual second | 8.0 | 0.9 |
+| Boot to "WholeSynthIsReady" (3.05 s virtual) | about 25 min | about 3 min |
+
+What is left is spread over Python event handling (exception entry, register access through the binding, peripheral models); no single item dominates.

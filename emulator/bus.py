@@ -60,7 +60,21 @@ class Bus:
         self.ledger: list[Access] = []
         self.keep = keep
         self.counts: Counter = Counter()
-        self.pc = 0          # updated by the CPU backend before each instruction
+        self.pc_state = None  # NativeCPU's shared hook state, when the per-instruction hook runs in C
+        self._pc = 0         # updated by the CPU backend before each instruction
+
+    @property
+    def pc(self):
+        """Address of the instruction being executed (for ledger entries and trap reports)."""
+        st = self.pc_state
+        return self._pc if st is None else st.bus_pc
+
+    @pc.setter
+    def pc(self, value):
+        if self.pc_state is None:
+            self._pc = value
+        else:
+            self.pc_state.bus_pc = value
 
     def attach(self, p: Peripheral):
         for q in self.peripherals:
