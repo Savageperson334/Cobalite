@@ -81,9 +81,11 @@ class SPITests(unittest.TestCase):
         self.assertEqual(link.log[-1][2], 0, 'loading TDR transferred nothing by itself')
         self.assertEqual(len(link.log), 1)
 
+        link.capture = []
         self.w(master, SPI0 + TDR, 0x5555)
         master.run(100)
         self.assertEqual(self.r(master, SPI0 + RDR), 0xFFF1)
+        self.assertEqual(link.capture, [0xFFF1], 'capture records what the slave sent')
         self.assertFalse(self.r(slave, SPI0 + SR) & UNDES)
 
     def test_slave_second_write_waits_in_tdr(self):
