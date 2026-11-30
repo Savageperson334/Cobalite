@@ -10,7 +10,7 @@ from __future__ import annotations
 import unicorn
 
 from .bus import Bus, Trap
-from .cpu import INTR_NAMES, UnicornCPU
+from .cpu import INTR_NAMES, make_cpu
 from .exceptions import ExceptionModel
 from . import board as boards
 from .peripherals.i2c_devices import EEPROM24M01, SGTL5000
@@ -130,7 +130,7 @@ class Machine:
                     self.models.append(self.flash_data)
                     windows.append((start, self.flash_data.SIZE))
             self.models.extend(self.uarts.values())
-        self.cpu = UnicornCPU(image, self.bus, windows, fill)
+        self.cpu = make_cpu(image, self.bus, windows, fill)
         # ASF's calibrated busy-wait (see cpu.py): 5.932 cycles per iteration on the SAM E70 roles, 14 on the SAM4E.
         self.cpu.delay_in_ram = True
         self.cpu.delay_cycles = 14.0 if image.role == 'panel' else 5.932
@@ -206,6 +206,7 @@ class Machine:
             'reason': result['reason'],
             'registers': {k: f'{v:#010x}' for k, v in regs.items()},
             'flags': cpu.flags(),
+            'instruction_hook': cpu.hook_kind,
             'last_pcs': [f'{a:#x}' for a in cpu.trace],
             'mmio_first_accesses': [a.as_dict() for a in self.bus.ledger[:200]],
             'mmio_summary': self.bus.summary(),

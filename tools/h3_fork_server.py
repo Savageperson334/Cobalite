@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boot the four-processor system once, then run probe scripts in forked copies of it.
 
-A full boot to "WholeSynthIsReady" costs about 18 minutes on the host. This server does it once (assumed
+A full boot to "WholeSynthIsReady" costs about 3 minutes on the host (25 with the Python instruction hook). This server does it once (assumed
 board, synthetic Cobalt8M signature, master EEPROM/flash state from --nvm; `--nvm ''` starts blank, i.e. the
 first-boot factory init; `--until TEXT` stops at another point of the master console), then waits. For each probe file
 dropped into the request folder as `req-<name>.py` it forks: the child is a copy-on-write snapshot of the whole
