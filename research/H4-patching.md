@@ -44,3 +44,7 @@ For `oled-version-banner`, both signatures give no pixel differences and identic
 - **Display font.** Text is drawn with Modal's own font. The verify renders show that every character used has a glyph (the font covers printable ASCII).
 
 Until the bootloader's checks are known, a patched file is for the emulator only.
+
+## Before anything is ever flashed
+
+`research/update-protocol.md` records what the vendor updater sends and which errors the bootloader can report. A patched file passes every transport check by construction; two bootloader checks ("Bad firmware", "Incorrect sub model") are not understood, and whether the bootloader survives a bad application image is not confirmed. Nothing is flashed.
