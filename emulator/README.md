@@ -51,6 +51,8 @@ The CPU loop does not install memory-write hooks: in Unicorn 2.1.4 such a hook c
 
 - `image.py`: pinned image loading (reuses `tools/cobalt_fetch_probe.decode`), per-role memory descriptors
 - `cpu.py`: Unicorn backend, memory map, traps, exact instruction counting, event queue, boundary stops
+- `native/`: the per-instruction hook in C, built on first use (see Speed above)
+- `panel_controls.py`: the panel's encoders, buttons, pedal switch and analogue inputs as labelled experiment inputs; pins and bit maps are read from the stock firmware's RAM (`research/H3-panel-controls.md`, `tools/h3_panel_controls.py`)
 - `exceptions.py`: ARMv7-M exception entry/return, priorities, masking, nesting, FP frames
 - `bus.py`: MMIO dispatch and access ledger; unclaimed accesses trap
 - `board.py`: strict and assumed board-input profiles
