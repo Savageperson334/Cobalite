@@ -99,6 +99,16 @@ class PWM(Peripheral):
 
 
 class TWIHS(Peripheral):
+    """SAM E70 TWIHS in master mode (datasheet TWIHS chapter: CR START 0, STOP 1, MSEN 2, MSDIS 3, SWRST 7;
+    MMR IADRSZ 9:8, MREAD 12, DADR 22:16; SR TXCOMP 0, RXRDY 1, TXRDY 2, NACK 8).
+
+    Transfers complete at once (no bus timing). A write transfer starts when THR is written: the device sees
+    a start, its address, the IADRSZ internal-address bytes (IADR, most significant first), then each THR
+    byte; CR.STOP ends it. A read transfer starts with CR.START and MREAD set: the internal-address bytes go
+    out as a write phase, then the device supplies bytes through RHR; a STOP requested before the last byte
+    is read ends the transfer when that byte is read. TXCOMP is clear while a transfer is open. The devices
+    on a bus are board knowledge (Board.i2c): a transfer to an address with no modelled device stops the run
+    (the real controller would see NACK only if nothing is there, which is unknown)."""
     NAME = 'TWIHS'
     SIZE = 0x100
     EVIDENCE = 'SAM E70 datasheet TWIHS chapter; Cobalt 2.1 master initialises TWIHS0.'
@@ -107,10 +117,60 @@ class TWIHS(Peripheral):
     def __init__(self, machine, name, base, irq):
         super().__init__(machine)
         self.NAME, self.BASE, self.irq = name, base, irq
+        self.devices = getattr(self, 'devices', {})
         self.reg = {off: 0 for off in self.STORED}
         self.imr = 0
         self.master = False
-        self.transfers = []
+        self.transfers = getattr(self, 'transfers', [])
+        self.open = None                  # (device, read) while a transfer is open
+        self.rhr, self.rxrdy, self.stop_pending, self.nack = 0, False, False, False
+
+    def attach(self, address, device):
+        self.devices[address] = device
+
+    def _mmr(self):
+        mmr = self.reg[0x04]
+        return (mmr >> 16) & 0x7F, bool(mmr >> 12 & 1), (mmr >> 8) & 3
+
+    def _begin(self, read):
+        dadr, _, iadrsz = self._mmr()
+        dev = self.devices.get(dadr)
+        rec = {'device': f'{dadr:#04x}', 'read': read,
+               'internal_address': f'{self.reg[0x0C]:#x}' if iadrsz else None, 'bytes': []}
+        if len(self.transfers) < 256:
+            self.transfers.append(rec)
+        if dev is None:
+            raise Trap(f'{self.NAME} I2C {"read from" if read else "write to"} device {dadr:#04x}'
+                       f'{f" (internal address {self.reg[0x0C]:#x})" if iadrsz else ""}: the device on this bus is not modelled',
+                       _pc(self.machine))
+        dev.start(False, address=dadr)
+        for k in range(iadrsz - 1, -1, -1):
+            dev.write_byte((self.reg[0x0C] >> (8 * k)) & 0xFF)
+        if read:
+            dev.start(True, address=dadr)
+        self.open, self._rec = (dev, read), rec
+
+    def _end(self):
+        if self.open:
+            self.open[0].stop()
+        self.open, self.rxrdy, self.stop_pending = None, False, False
+
+    def _fetch(self):
+        self.rhr = self.open[0].read_byte()
+        self._rec['bytes'].append(self.rhr)
+        self.rxrdy = True
+
+    def status(self, peek=False):
+        sr = int(self.open is None) | int(self.rxrdy) << 1 | int(self.master and not (self.open and self.open[1])) << 2
+        sr |= int(self.nack) << 8
+        if not peek:
+            self.nack = False
+        return sr
+
+    def _irq(self):
+        exc = getattr(self.machine, 'exceptions', None)
+        if exc is not None:
+            exc.set_line(self.irq, bool(self.status(peek=True) & self.imr))
 
     def read(self, offset, size):
         if size != 4:
@@ -118,21 +178,23 @@ class TWIHS(Peripheral):
         if offset in self.reg:
             return self.reg[offset]
         if offset == 0x20:
-            return 0x1 | 0x4 if self.master else 0x1     # idle: TXCOMP; TXRDY once master mode is on
+            v = self.status()
+            self._irq()
+            return v
         if offset == 0x2C:
             return self.imr
         if offset == 0x30:
-            return 0
+            v = self.rhr
+            if self.open and self.open[1] and self.rxrdy:
+                if self.stop_pending:
+                    self._end()
+                else:
+                    self._fetch()
+            else:
+                self.rxrdy = False
+            self._irq()
+            return v
         return None
-
-    def _transfer(self, op, data=None):
-        mmr = self.reg[0x04]
-        dadr, mread, iadrsz = (mmr >> 16) & 0x7F, bool(mmr >> 12 & 1), (mmr >> 8) & 3
-        self.transfers.append({'device': f'{dadr:#04x}', 'read': mread, 'internal_address': f'{self.reg[0x0C]:#x}' if iadrsz else None,
-                               'op': op, 'data': data})
-        raise Trap(f'{self.NAME} I2C {"read from" if mread else "write to"} device {dadr:#04x}'
-                   f'{f" (internal address {self.reg[0x0C]:#x})" if iadrsz else ""}: the device on this bus is not modelled',
-                   _pc(self.machine))
 
     def write(self, offset, size, value):
         if size != 4:
@@ -145,26 +207,50 @@ class TWIHS(Peripheral):
                 self.master = True
             if value & 0x8:
                 self.master = False
-            if value & 0x1 and self.master:
-                self._transfer('start')
+            if self.master and value & 0x1:
+                _, mread, _ = self._mmr()
+                if self.open:
+                    self._end()                    # repeated start closes the previous transfer
+                if mread:
+                    self._begin(True)
+                    self._fetch()
+            if self.master and value & 0x2:
+                if self.open and self.open[1]:
+                    self.stop_pending = True
+                else:
+                    self._end()
+            self._irq()
             return True
         if offset in self.reg:
             self.reg[offset] = value
             return True
         if offset == 0x24:
             self.imr |= value
+            self._irq()
             return True
         if offset == 0x28:
             self.imr &= ~value
+            self._irq()
             return True
         if offset == 0x34:
             if not self.master:
                 return True              # THR loaded with master mode off: no transfer starts
-            self._transfer('write', f'{value & 0xFF:#04x}')
+            if self.open is None:
+                self._begin(False)
+            self.open[0].write_byte(value & 0xFF)
+            self._rec['bytes'].append(value & 0xFF)
+            self._irq()
+            return True
         return False
 
     def describe(self):
         d = super().describe()
         cwgr = self.reg[0x10]
-        d.update(base=f'{self.BASE:#010x}', master_enabled=self.master, cwgr=f'{cwgr:#x}', transfers=self.transfers[:16])
+        d.update(base=f'{self.BASE:#010x}', master_enabled=self.master, cwgr=f'{cwgr:#x}',
+                 devices={f'{a:#04x}': type(x).__name__ for a, x in self.devices.items()},
+                 transfer_count=len(self.transfers),
+                 transfers=[dict(t, bytes=bytes(t['bytes']).hex()) for t in self.transfers[:24]])
+        for x in {id(x): x for x in self.devices.values()}.values():
+            if hasattr(x, 'describe'):
+                d[f'device_{type(x).__name__}'] = x.describe()
         return d

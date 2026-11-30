@@ -31,7 +31,13 @@ Modes: `strict` has no peripheral models, `scb` stores only VTOR and CPACR (both
 
 `--board strict` (default) stops whenever firmware reads an input whose level depends on the circuit board; `--board assumed` applies the labelled assumptions in `emulator/board.py` and lists every pin it assumed. `--slave-instance A|B` selects the slave index strap.
 
-`system --no-spi-links` leaves the master↔slave SPI links (`SPI_LINK_MAP`, a labelled assumption) unconnected.
+`system --no-spi-links` leaves the master↔slave SPI links (`SPI_LINK_MAP`, a labelled assumption) unconnected; `--no-gpio-links` leaves master PD10 unconnected to the slaves (`GPIO_PD10`, assumed board only).
+
+The assumed board also places devices the firmware talks to, each a labelled assumption with its evidence in `board.py`: an SGTL5000 codec on master TWIHS0 0x0A, clocked from PCK2, whose I2S clocks drive the master SSC; and a blank 1-Mbit EEPROM at 0x50/0x51, so the master runs its own factory-init path. The strict board has none of them and stops at the first transfer.
+
+`system --nvm cobalt_work/nvm` loads the master's EEPROM and data-flash state from that folder (if saved from the same image) and saves it at the end, so a factory init done once can be reused by later runs.
+
+The CPU loop does not install memory-write hooks: in Unicorn 2.1.4 such a hook corrupts execution after conditional stores in Thumb IT blocks (`tests/test_cpu_it.py`).
 
 `status --record` rewrites `research/cobalt8-2.1-h3-stops.json` (or `-assumed.json`). Do that deliberately when a new model moves a stop; the tests fail if a stop changes otherwise. `COBALITE_STOCK_TESTS=full` adds the slower real-image tests; `COBALITE_STOCK_TESTS=system` runs the four-processor SPI handshake test (about 4 minutes).
 
@@ -44,7 +50,7 @@ Modes: `strict` has no peripheral models, `scb` stores only VTOR and CPACR (both
 - `board.py`: strict and assumed board-input profiles
 - `display.py`: SSD1306-family OLED decoder and dependency-free PNG writer
 - `system.py`: panel, master and two slaves on one virtual clock with serial and SPI links
-- `peripherals/`: SCS (VTOR, CPACR, SHCSR, ICSR, AIRCR, MPU, M7 caches, SysTick, NVIC), EEFC, flash window and boot memory, PMC, WDT, PIO (with input change interrupts), UART/USART, AFEC, PWM, TC, SPI/QSPI (`spi.py`: timed full-duplex master and slave mode, PDC), TWIHS, XDMAC (request-paced for SPI), MATRIX, SDRAMC
+- `peripherals/`: SCS (VTOR, CPACR, SHCSR, ICSR, AIRCR, MPU, M7 caches, SysTick, NVIC), EEFC, flash window and boot memory, PMC, WDT, PIO (with input change interrupts), UART/USART, AFEC, PWM, TC, SPI/QSPI (`spi.py`: timed full-duplex master and slave mode, PDC), TWIHS (I2C master), SSC, XDMAC (request-paced for SPI and SSC), MATRIX, SDRAMC; `i2c_devices.py` (assumed SGTL5000 codec and 24CM01 EEPROM)
 - `machine.py`: composes one processor for a mode
 - `differential.py`: comparison against `tools/cobalt_reset_trace.py`
 - `tests/`: synthetic fixtures (tiny assembler and container encoder) plus real-image checks that skip when `stock/` is empty

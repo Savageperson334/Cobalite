@@ -96,7 +96,11 @@ STOPS = ROOT / 'research' / 'cobalt8-2.1-h3-stops.json'
 
 def cmd_system(a):
     from .system import System
-    s = System(a.folder, board=a.board, signature=_signature(a), quantum_us=a.quantum_us, spi_links=not a.no_spi_links)
+    s = System(a.folder, board=a.board, signature=_signature(a), quantum_us=a.quantum_us, spi_links=not a.no_spi_links,
+               gpio_links=False if a.no_gpio_links else None)
+    if a.nvm and (pathlib.Path(a.nvm) / 'nvm.json').is_file():
+        meta = s.load_nvm(a.nvm)
+        print(f'loaded master EEPROM/data flash from {a.nvm} (saved at {meta["virtual_time_ms"]} ms of an earlier run)')
     t = time.perf_counter()
     step = max(1.0, a.ms / 10)
     done = 0.0
@@ -112,10 +116,15 @@ def cmd_system(a):
     for link in d['links']:
         print(f'{link["link"]}: ' + (', '.join(f'{t["t_us"] / 1000:.2f} ms {t["from"]}: {t["bytes"]}' for t in link['transfers'])
                                     or 'no traffic'))
+    for link in d['gpio_links']:
+        print(f'{link["link"]}: {link["edges"]} edges')
     for link in d['spi_links']:
         print(f'{link["link"]}: {link["frames"]} frames ' +
               ', '.join(f'{f["mosi"]}->{f["miso"]}' for f in link['first_frames'][:8]))
     print('master console:\n  ' + d['master_console'].strip().replace('\n', '\n  '))
+    if a.nvm:
+        s.save_nvm(a.nvm)
+        print(f'saved master EEPROM/data flash to {a.nvm}')
     WORK.mkdir(parents=True, exist_ok=True)
     (WORK / 'system.json').write_text(json.dumps(d, indent=2), encoding='utf-8')
     print(f'report: {(WORK / "system.json").relative_to(ROOT)}')
@@ -212,6 +221,9 @@ def main(argv=None):
     y.add_argument('--board', choices=('strict', 'assumed'), default='assumed')
     y.add_argument('--quantum-us', type=float, default=10.0)
     y.add_argument('--no-spi-links', action='store_true', help='leave the master-slave SPI links unconnected')
+    y.add_argument('--nvm', help='folder for the master EEPROM/data-flash state: loaded at start if present, saved at the end '
+                                 '(keep it under cobalt_work/)')
+    y.add_argument('--no-gpio-links', action='store_true', help='leave master PD10 unconnected to the slaves (GPIO_PD10)')
     a = p.parse_args(argv)
     try:
         return {'verify': cmd_verify, 'run': cmd_run, 'status': cmd_status, 'display': cmd_display,

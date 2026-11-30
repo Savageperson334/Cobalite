@@ -40,6 +40,9 @@ BASIC = [A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3, A.U
 FP_REGS = [getattr(A, 'UC_ARM_REG_S%d' % i) for i in range(16)]
 
 
+IT_BITS = 0x0600FC00        # xPSR ICI/IT fields
+
+
 def name(exc):
     return NAMES.get(exc, f'IRQ {exc - 16}' if exc >= 16 else f'exception {exc}')
 
@@ -120,9 +123,8 @@ class ExceptionModel:
         if exc is None:
             return
         if self.group(self.priority(exc)) < self.execution_priority():
-            if self._in_it_block():
-                self.m.cpu.at(self.m.cpu.count + 1, lambda: None)
-                return
+            # No IT-block check: boundaries are never inside an IT block (cpu._code), and Unicorn's XPSR IT
+            # bits can be stale, which would postpone the interrupt for no reason.
             self.enter(exc)
         elif not self._polling:
             self._polling = True
@@ -130,10 +132,6 @@ class ExceptionModel:
             def poll():
                 self._polling = False
             self.m.cpu.at(self.m.cpu.count + MASK_POLL, poll)
-
-    def _in_it_block(self):
-        x = self.m.cpu.uc.reg_read(A.UC_ARM_REG_XPSR)
-        return bool(((x >> 25) & 0x3) | ((x >> 10) & 0x3F))
 
     def _push(self, sp, words):
         self.m.cpu.uc.mem_write(sp, struct.pack('<%dI' % len(words), *[w & 0xFFFFFFFF for w in words]))
@@ -149,7 +147,10 @@ class ExceptionModel:
         realign = (sp - frame) & 4 and bool(self.scs.ccr & 0x200)
         new_sp = (sp - frame) & ~7 if realign else sp - frame
         ret = cpu.pc if return_address is None else return_address
-        xpsr = uc.reg_read(A.UC_ARM_REG_XPSR)
+        # IT/ICI bits (26:25, 15:10) are stacked as 0: exceptions are only taken at instruction boundaries
+        # outside IT blocks (Unicorn will not stop inside one, see cpu._code), so any IT bits read here are
+        # stale translator state, and restoring them on return would start a phantom IT block.
+        xpsr = uc.reg_read(A.UC_ARM_REG_XPSR) & ~IT_BITS
         stacked_xpsr = (xpsr & ~0x3FF) | (self.active[-1] if self.active else 0) | (0x200 if realign else 0)
         words = [uc.reg_read(r) for r in BASIC] + [ret, stacked_xpsr]
         if fpca:
@@ -212,6 +213,9 @@ class ExceptionModel:
         xpsr = words[7]
         new_sp = sp + frame + (4 if xpsr & 0x200 else 0)
         uc.reg_write(A.UC_ARM_REG_PSP if use_psp else A.UC_ARM_REG_MSP, new_sp)
+        if xpsr & IT_BITS:
+            raise Trap(f'exception return with IT state {xpsr:#x} in the stacked xPSR: resuming inside an IT block '
+                       'is not modelled', cpu.pc)
         uc.reg_write(A.UC_ARM_REG_XPSR, (xpsr & ~0x3FF) | 0x01000000)
         self.log.append(('exit', exc, cpu.count, words[6]))
         cpu.pc = words[6] & ~1

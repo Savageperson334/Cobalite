@@ -281,7 +281,8 @@ class XDMACTests(unittest.TestCase):
         self.ch(a, 0, 0x18); a.str(4, 0)                                        # CNDA
         self.ch(a, 0, 0x1C); a.movs(1, 0x09); a.str(1, 0)                       # CNDC: NDE, view 1
         self.ch(a, 0, 0x28); a.ldr_const(1, 1 | (1 << 4) | (1 << 16) | (22 << 24)); a.str(1, 0)   # UART1 TX
-        self.ch(a, 2, 0x28); a.ldr_const(1, 1 | (33 << 24)); a.str(1, 0)        # SSC RX: not modelled
+        self.ch(a, 2, 0x20); a.movs(1, 4); a.str(1, 0)                          # CUBC 4
+        self.ch(a, 2, 0x28); a.ldr_const(1, 1 | (33 << 24)); a.str(1, 0)        # SSC RX: receiver never clocked
         a.ldr_const(0, self.X + 0x1C); a.movs(1, 5); a.str(1, 0)               # GE channels 0 and 2
         a.label('x'); a.b('x')
         m = self.machine(a)
@@ -291,4 +292,4 @@ class XDMACTests(unittest.TestCase):
         self.assertFalse(chans[0]['enabled'])
         self.assertTrue(m.xdmac.ch[0].cis & 2, 'end of linked list')
         self.assertTrue(chans[2]['enabled'])
-        self.assertEqual(chans[2]['waiting_for'], 'SSC RX')
+        self.assertEqual(chans[2]['waiting_for'], 'SSC RX request')

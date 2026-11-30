@@ -13,13 +13,14 @@ Descriptor UBC word: UBLEN 23:0, NDE 24, NSEN 25, NDEN 26, NVIEW 28:27; views 0-
 
 Semantics and limits:
   * Memory-to-memory channels run to completion as soon as they are enabled (no bus timing).
-  * Peripheral-synchronised channels move data when the peripheral asks. SPI and QSPI channels move one data
-    unit per request: a transmit request while TDRE is set, a receive request while RDRF is set, so a block
-    takes as long as its frames on the bus. UART/USART transmit channels still hand over each microblock at
-    once (the UART models have no transmit timing); receive channels take bytes as the peripheral receives
-    them. A channel whose peripheral is not modelled stays enabled and waits, like hardware with no
+  * Peripheral-synchronised channels move data when the peripheral asks. SPI, QSPI, SSC and UART/USART channels
+    move one data unit per request: a transmit request while the transmit holding register is free, a
+    receive request while received data is waiting, so a block takes as long as its characters or frames on
+    the line. A channel whose peripheral is not modelled stays enabled and waits, like hardware with no
     requests, and is listed as waiting; no data is invented.
-  * Fixed and incrementing addressing only; stride modes (SAM/DAM 2-3), MEMSET mode and flush/suspend trap.
+  * Fixed and incrementing addressing only; stride modes (SAM/DAM 2-3), MEMSET mode, software requests
+    (GSWR) and flush (GSWF) trap. Read/write suspend (GRS/GWS/GRWS/GRWR) is modelled per channel: a suspended
+    channel moves no data until it is resumed; requests that arrive meanwhile are served on resume.
   * The single XDMAC interrupt line is any channel with (CIS & CIM) and its GIM bit set.
 """
 from __future__ import annotations
@@ -29,6 +30,7 @@ import struct
 from ..bus import Peripheral, Trap
 
 CHANNELS = 24
+ALL = (1 << CHANNELS) - 1
 BIS, LIS, DIS = 1, 2, 4
 WIDTH = {0: 1, 1: 2, 2: 4, 3: 8}
 # SAM E70 XDMAC peripheral hardware request numbers (datasheet table "Peripheral Hardware Requests").
@@ -130,8 +132,8 @@ class Channel:
     def run(self, budget=4096):
         """Advance as far as data can move now. Re-entrant requests (a peripheral asking again while this
         channel is feeding it) are absorbed by the loop already running."""
-        if self._running:
-            return
+        if self._running or self.x.is_suspended(self.n):
+            return                          # a suspended channel moves no data (XDMAC_GRS/GWS)
         self._running = True
         try:
             self._run(budget)
@@ -273,13 +275,17 @@ class XDMAC(Peripheral):
         self.ch = [Channel(self, n) for n in range(CHANNELS)]
         self.gim = 0
         self.gcfg = self.gwac = 0
-        self.suspended = 0
+        self.rsus = self.wsus = 0          # per-channel read / write suspend (GRS/GWS/GRWS/GRWR)
+        self.suspend_log = []
 
     def pc(self):
         return self.machine.bus.pc if self.machine else None
 
     def uc(self):
         return self.machine.cpu.uc
+
+    def is_suspended(self, n):
+        return bool((self.rsus | self.wsus) >> n & 1)
 
     def dma_target(self, perid):
         return getattr(self.machine, 'dma_targets', {}).get(perid)
@@ -309,8 +315,10 @@ class XDMAC(Peripheral):
             return sum(1 << c.n for c in self.ch if c.cis & c.cim)
         if offset == 0x24:
             return sum(1 << c.n for c in self.ch if c.enabled)
-        if offset in (0x28, 0x2C, 0x30):
-            return self.suspended
+        if offset == 0x28:
+            return self.rsus
+        if offset == 0x2C:
+            return self.wsus
         if 0x50 <= offset < 0x50 + 0x40 * CHANNELS:
             c = self.ch[(offset - 0x50) // 0x40]
             off = (offset - 0x50) % 0x40
@@ -347,9 +355,27 @@ class XDMAC(Peripheral):
                     c.cis |= DIS
             self.update_irq()
             return True
-        if offset in (0x28, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x40):
+        if offset in (0x28, 0x2C, 0x30, 0x34):
+            # GRS / GWS: read / write suspend bits (read-write); GRWS: set both; GRWR: clear both.
+            if offset == 0x28:
+                self.rsus = value & ALL
+            elif offset == 0x2C:
+                self.wsus = value & ALL
+            elif offset == 0x30:
+                self.rsus |= value & ALL
+                self.wsus |= value & ALL
+            else:
+                self.rsus &= ~value
+                self.wsus &= ~value
+            if len(self.suspend_log) < 64:
+                self.suspend_log.append((self.machine.cpu.count if self.machine else 0, offset, value))
+            for c in self.ch:
+                if c.enabled and not self.is_suspended(c.n):
+                    c.run()
+            return True
+        if offset in (0x38, 0x3C, 0x40):
             if value:
-                raise Trap(f'XDMAC suspend/flush register {offset:#x} = {value:#x} is not modelled', self.pc())
+                raise Trap(f'XDMAC software request/flush register {offset:#x} = {value:#x} is not modelled', self.pc())
             return True
         if 0x50 <= offset < 0x50 + 0x40 * CHANNELS:
             return self.ch[(offset - 0x50) // 0x40].write((offset - 0x50) % 0x40, value)

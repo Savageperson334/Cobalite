@@ -60,6 +60,8 @@ class PMC(Peripheral):
         self.reg = {MOR: MOSCRCEN, PLLAR: 0x00003F00, MCKR: 0x00000001, SCSR: 0, PCSR0: 0, PCSR1: 0, WPMR: 0, UCKR: 0}
         self.ignored_writes = 0
         self.pck = {}
+        self.usb = 0
+        self.fast_startup = {0x70: 0, 0x74: 0}
         self.write_only_reads = 0
 
     def status(self) -> int:
@@ -109,6 +111,10 @@ class PMC(Peripheral):
             return self.reg[offset]
         if 0x40 <= offset < 0x40 + 4 * self.pck_count():
             return self.pck.get((offset - 0x40) // 4, 0)
+        if offset == 0x38:
+            return self.usb
+        if offset in (0x70, 0x74):
+            return self.fast_startup[offset]
         return None
 
     def write(self, offset, size, value):
@@ -139,6 +145,14 @@ class PMC(Peripheral):
         if 0x40 <= offset < 0x40 + 4 * self.pck_count():
             self.pck[(offset - 0x40) // 4] = value
             return True
+        if offset == 0x38:
+            self.usb = value                # PMC_USB: USBS bit 0, USBDIV 11:8 (stored; the USB clock is reported)
+            return True
+        if offset in (0x70, 0x74):
+            self.fast_startup[offset] = value   # PMC_FSMR / PMC_FSPR: wake-up sources from wait mode (stored)
+            return True
+        if offset == 0x78:
+            return True                     # PMC_FOCR: clears the oscillator-fault flag, which never sets here
         for en, dis, st in ((SCER, SCDR, SCSR), (PCER0, PCDR0, PCSR0), (PCER1, PCDR1, PCSR1)):
             if offset == en:
                 self.reg[st] |= value
