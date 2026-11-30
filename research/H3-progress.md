@@ -12,7 +12,7 @@ Against [the H3/H4 plan](../docs/CLAUDE_EMULATOR_PLAN.md). Inputs: the owner's t
 | H3.3 stock OLED output | **Reached.** The original panel firmware initialises the display and draws its own screens; the emulator decodes them from the SPI traffic the firmware generates. See below. |
 | H3.4 input and navigation | Not started; GPIO/ADC input paths are identified (below). |
 | H3.5 master and slaves | **Start-up runs end to end into factory init.** All four processors run on one virtual clock (`python -m emulator system stock`). The panel and master exchange their start-up messages, and the master finds both slaves over SPI ("Slave 0/1 responded DSP ready", from modelled SPI semantics only). With the assumed board (SGTL5000 codec, blank EEPROM, blank data flash) the master then resets the codec and runs its own first-boot factory init: EEPROM erase, default patches, sequences in on-chip flash. Meanwhile the panel shows "DO NOT POWER OFF / Factory reset in progress...". |
-| H3.6 audio | **The block pipeline runs from stock code.** In a normal boot the codec's I2S clock paces the master's SSC. Each 256-word SSC block toggles master PD10 (assumed link to the slaves). Each slave arms one 2 KB SPI transmit block per edge, and the master clocks it in over SPI0/QSPI. In 3.5 s of virtual time that is 564 blocks on every channel, lossless and in lockstep. Sample content is not examined yet (no notes are played; the codec input is silence). |
+| H3.6 audio | **Stock firmware makes sound.** A MIDI note fed into the panel's MIDI input (labelled experiment) is played by the slaves' synth engine, mixed by the master and sent to the codec: program 20, note 60 gives a 261.6 Hz harmonic tone with a pitch glide (see "First sound"). **The block pipeline runs from stock code.** In a normal boot the codec's I2S clock paces the master's SSC. Each 256-word SSC block toggles master PD10 (assumed link to the slaves). Each slave arms one 2 KB SPI transmit block per edge, and the master clocks it in over SPI0/QSPI. In 3.5 s of virtual time that is 564 blocks on every channel, lossless and in lockstep. Sample content is not examined yet (no notes are played; the codec input is silence). |
 
 ## Headline: the panel draws its own screens
 
@@ -185,6 +185,25 @@ This confirms the PIO edge model end to end against the stock handlers: ISR read
 
 Where PD10 and PA1 come from on the board (a master timer or audio-interface pin, presumably) is not known.
 
+## First sound (labelled experiment)
+
+`tools/h3_midi_note_experiment.py` boots normally from the saved post-factory-init state, then feeds MIDI bytes into the panel's UART0 at 31,250 baud. That is what a keyboard on MIDI IN would send; the bytes are labelled `SYNTHETIC MIDI INPUT`. The script records every word the master's SSC sends to the codec, plus everything each slave streams over SPI. `tools/h3_fork_server.py` boots once and runs probes in forked copy-on-write snapshots, so each further question costs minutes instead of a full boot. Recordings go to `cobalt_work/audio/`; they are the stock firmware's sound and are not committed.
+
+**Path of a note**, traced in the emulator:
+1. Panel UART0 receives `90 3C 64`. The panel's MIDI handler (0x430DA4, parser 0x429709) sends the master the packet `09 90 48 64` (Note On, note 72: the default patch transposes up an octave).
+2. The master forwards the same packet to **both** slaves over UART1/UART3.
+3. Slave A allocates a voice. Its voice structure (0x2040C604, 0x290 bytes per voice, four voices) gets three oscillators at 515.2, 523.25 and 524.0 Hz, with phase increments of 0.0109 per sample.
+4. The slave's render routine (0x43F410) produces 128 samples per voice per block. It sends them to the master as **32-bit floats**, each split into two 16-bit SPI frames, low half first: 512 floats per 2.67 ms block, four voices one after another.
+5. The master mixes them and sends the result to the codec as 32-bit I2S words.
+
+| Patch | Result (note 60, 500 ms) |
+|---|---|
+| default after boot ("Riser Pad ATSQ") | mostly an envelope-shaped DC level, little pitch content in the first 0.5 s; consistent with a pad whose filter starts almost closed |
+| program 20 | clear harmonic tone, fundamental 261.6 Hz with harmonics at 523, 785 Hz…, pitch glide into the note over ~150 ms, peak about −20 dBFS |
+| program 5 | the master reads address 0x000000C8 (a NULL pointer + 0xC8) at 0x436A2A when the note starts. On the chip that is the start of flash, Modal's bootloader, which is not in the update file. The run stops there rather than guess the value. |
+
+Not done yet: checking pitch accuracy across notes, comparing against a recording from real hardware, and longer notes (the default patch's sweep needs several seconds).
+
 ## Emulator fault found in this pass: Unicorn IT-block bug
 
 The emulator used a `UC_HOOK_MEM_WRITE` hook on SRAM to record which bytes were written. In Unicorn 2.1.4, a memory-write hook on a *conditional store inside a Thumb IT block* leaves stale IT state behind. The next translation block then executes as if it were still inside the IT block, so unconditional instructions can be skipped.
@@ -323,7 +342,7 @@ PA1's source, the content of audio samples, MIDI input, panel controls, I2C devi
 
 ## Next concrete tasks
 
-1. **Listen to the pipeline.** Record what the master's SSC sends to the codec (`SSC.external['sink']`) and what the slaves send over SPI, then play a note. Panel inputs or MIDI on the panel's UART0 would provide one.
+1. **Compare with real hardware.** Record the same patch and note from a real Cobalt8M and compare pitch, envelope and spectrum with the emulator's capture. Sweep notes to check tuning.
 2. **Repeat the first-boot run** with timed UARTs, and confirm the panel shows its post-reset screen and the master writes its "formatted" flag without faults (about 50 minutes on the host).
 3. **Find PA1's source** on the slaves (a timestamped input; the master does not drive it).
 4. **Panel inputs (H3.4)**: map the GPIO pins and ADC channels the panel main loop reads to physical controls; `board.pins_assumed` lists every pin read.

@@ -481,12 +481,15 @@ class SPILink:
         self.name, self.master, self.slave, self.chip_select = name, master, slave, chip_select
         self.log = []
         self.before_exchange = None      # System.sync hook: bring the slave's processor up to this moment
+        self.capture = None              # optional list: every word the slave sends is appended (experiments)
         master.link = self
 
     def exchange(self, mosi_word):
         if self.before_exchange is not None:
             self.before_exchange()
         miso = self.slave.slave_frame(mosi_word)
+        if self.capture is not None:
+            self.capture.append(miso)
         if len(self.log) < 4096:
             self.log.append((self.master.machine.cpu.count, mosi_word, miso))
         return miso

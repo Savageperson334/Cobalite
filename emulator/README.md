@@ -24,6 +24,8 @@ Put your own official update files in `stock/` (names in [docs/EMULATOR_H2.md](.
     python -m emulator system stock --ms 470 --signature research/fixtures/synthetic-cobalt8m-signature.json
                                                          # through the master-slave SPI handshake ("DSP ready")
     python tools/h3_pio_edge_experiment.py               # LABELLED EXPERIMENT: synthetic PD10/PA1 edges on the slaves
+    python tools/h3_midi_note_experiment.py --program 20 # LABELLED EXPERIMENT: MIDI note into the panel, codec output to WAV
+    python tools/h3_fork_server.py --dir /tmp/fs &       # boot once, then run probe scripts in forked snapshots
     python tools/cobalite_patch.py verify oled-incorrect-firmware   # H4: version-gated text patch, emulator-verified
     python -m unittest discover -s emulator/tests -t .  # tests (also run by npm test)
 
