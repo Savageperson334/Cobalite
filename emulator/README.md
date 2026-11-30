@@ -39,6 +39,8 @@ The assumed board also places devices the firmware talks to, each a labelled ass
 
 `system --nvm cobalt_work/nvm` loads the master's EEPROM and data-flash state from that folder (if saved from the same image) and saves it at the end, so a factory init done once can be reused by later runs.
 
+Busy-wait delays are charged at ASF's calibrated cost (5.932 cycles per loop iteration on the SAM E70 roles, 14 on the SAM4E), so `delay_ms(N)` in the firmware lasts N ms of virtual time; reported "instruction" counts are virtual CPU cycles. `tools/h3_fork_server.py --nvm '' --until 'Init Globals'` boots the first-boot path instead and stops at another console marker.
+
 The CPU loop does not install memory-write hooks: in Unicorn 2.1.4 such a hook corrupts execution after conditional stores in Thumb IT blocks (`tests/test_cpu_it.py`).
 
 `status --record` rewrites `research/cobalt8-2.1-h3-stops.json` (or `-assumed.json`). Do that deliberately when a new model moves a stop; the tests fail if a stop changes otherwise. `COBALITE_STOCK_TESTS=full` adds the slower real-image tests; `COBALITE_STOCK_TESTS=system` runs the four-processor SPI handshake test (about 4 minutes).

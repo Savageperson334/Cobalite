@@ -11,7 +11,7 @@ Against [the H3/H4 plan](../docs/CLAUDE_EMULATOR_PLAN.md). Inputs: the owner's t
 | H3.2 panel startup peripherals | **Done for start-up.** Clocks, flash controller and user signature, watchdog, GPIO, MPU, caches, SysTick, NVIC and **exception entry/return**, UARTs, ADC, PWM, timer/counters and SPI are modelled. The panel runs its main loop with interrupts. |
 | H3.3 stock OLED output | **Reached.** The original panel firmware initialises the display and draws its own screens; the emulator decodes them from the SPI traffic the firmware generates. See below. |
 | H3.4 input and navigation | Not started; GPIO/ADC input paths are identified (below). |
-| H3.5 master and slaves | **Start-up runs end to end into factory init.** All four processors run on one virtual clock (`python -m emulator system stock`). The panel and master exchange their start-up messages, and the master finds both slaves over SPI ("Slave 0/1 responded DSP ready", from modelled SPI semantics only). With the assumed board (SGTL5000 codec, blank EEPROM, blank data flash) the master then resets the codec and runs its own first-boot factory init: EEPROM erase, default patches, sequences in on-chip flash. Meanwhile the panel shows "DO NOT POWER OFF / Factory reset in progress...". |
+| H3.5 master and slaves | **First boot runs end to end, to the panel's home screen; a normal boot reaches "WholeSynthIsReady" and the running audio pipeline.** All four processors run on one virtual clock (`python -m emulator system stock`). The panel and master exchange their start-up messages, and the master finds both slaves over SPI ("Slave 0/1 responded DSP ready", from modelled SPI semantics only). With the assumed board (SGTL5000 codec, blank EEPROM, blank data flash) the master then resets the codec and runs its own first-boot factory init: EEPROM erase, default patches, sequences in on-chip flash. Meanwhile the panel shows "DO NOT POWER OFF / Factory reset in progress...". |
 | H3.6 audio | **Stock firmware makes sound.** A MIDI note fed into the panel's MIDI input (labelled experiment) is played by the slaves' synth engine, mixed by the master and sent to the codec: program 20, note 60 gives a 261.6 Hz harmonic tone with a pitch glide (see "First sound"). **The block pipeline runs from stock code.** In a normal boot the codec's I2S clock paces the master's SSC. Each 256-word SSC block toggles master PD10 (assumed link to the slaves). Each slave arms one 2 KB SPI transmit block per edge, and the master clocks it in over SPI0/QSPI. In 3.5 s of virtual time that is 564 blocks on every channel, lossless and in lockstep. Sample content is not examined yet (no notes are played; the codec input is silence). |
 
 ## Headline: the panel draws its own screens
@@ -61,13 +61,13 @@ Both sides use the same framing: **USB-MIDI-style 4-byte event packets** (code i
 
 The master waits in its start-up loop (0x44277C) until that SysEx has been handled (flag 0x204019AE). Then it continues: EEPROM check, factory init. The CC 127 = 1 reply makes the panel draw its own **"DO NOT POWER OFF / Factory reset in progress..."** screen with an animated progress mark.
 
-**Factory init completes.** In a full run (about 5.9 s of virtual time, 50 minutes on the host) the master prints:
+**Factory init completes.** In a full first-boot run (13.7 s of virtual time with calibrated delays, about two hours on the host) the master prints:
 - "Writing production seq names...", "SEQ INIT COMPLETE";
 - "Init FX...", "FX init start", "FX init end";
 - "Init QR...", "Init Globals...";
 - "Sending patch names to panel...".
 
-It sets the EEPROM flag at 0x1FFFF to 1 and sends the panel CC 127 = 2 followed by the names. In that first-boot run, made before UART transmit was timed, the panel then wrote outside its RAM in its patch-name handler (0x41E360). The master's messages were well formed. The panel was flooded by an untimed burst (see "Timed UART transmit" below). The first-boot run has not been repeated since that fix.
+It sets the EEPROM flag at 0x1FFFF to 1 and sends the panel CC 127 = 2 followed by the names, then "Sending WholeSynthIsReady". With calibrated delays the whole first boot completes without a fault: the panel leaves the factory-reset screen, shows its splash while the names arrive, and ends on its home screen, **"000 Riser Pad ATSQ / Load Patch"**. The audio block pipeline starts, and the EEPROM and flash contents are byte-identical to the state saved from the earlier run. Earlier runs faulted in the panel's patch-name handler (0x41E360) about 135 ms into the names. The cause was the emulator's delay loop running 1.98× too fast: the master paces name messages with `delay_ms(2)`, and at double rate the panel's 1,024-byte packet ring (0x20006258) overflowed. At the real rate its peak fill is 420 bytes.
 
 **Normal boot (second power-up).** Starting from the state saved after factory init (`--nvm`), the master skips factory init. Right after "Slave 0/1 responded DSP ready" it prints "Sending patch names to panel... Done", "Sending Seq names to panel... Done", "Sending FX names to panel... Done" and "Sending WholeSynthIsReady" (about 43 KB to the panel by 1.8 s). The panel keeps its "COBALT8M v2.1" splash with the progress bar moving. Then the firmware itself sets up the codec and starts the audio clock:
 - codec: PLL mode, I2S master, 32-bit slots, 64 bit clocks per frame;
@@ -89,7 +89,7 @@ PD10 changes level every 2.66 ms (565 edges in total, counting the initial level
 
 Two emulator fixes made this exact:
 1. **Processor sync.** The System now steps every processor to absolute target times. The SPI and GPIO links bring the receiving slave up to the master's current time before an edge or a frame arrives. Before this, the slave armed each block a quantum late, the master had already clocked frames, and about 35 % of blocks were lost.
-2. **Timed UART transmit.** Characters take 10 bit-times at the configured baud. Before this, the master emptied its whole transmit buffer at once, and the panel received about 64 bytes per 10 µs instead of one per 19 µs. Its receive interrupt starved its main loop, its packet ring overflowed, and a corrupted name message made it write outside its RAM. That is also the likely cause of the panel fault in the first-boot run above.
+2. **Timed UART transmit.** Characters take 10 bit-times at the configured baud. Before this, the master emptied its whole transmit buffer at once, and the panel received about 64 bytes per 10 µs instead of one per 19 µs. Its receive interrupt starved its main loop, its packet ring overflowed, and a corrupted name message made it write outside its RAM. (The first-boot fault needed a second fix; see "Delay calibration".)
 
 **Saved state for later runs.** `python -m emulator system stock --ms N --nvm cobalt_work/nvm` loads the master's EEPROM and data flash from that folder if it holds a state saved from the same master image, and saves them at the end. After one complete factory init, later runs can start from what the firmware itself wrote (assumption `NVM_FROM_EMULATION`). The files contain Modal's default patches and sequences, so they stay in the ignored `cobalt_work/`.
 
@@ -108,8 +108,8 @@ The causal chain, as the emulator now runs it:
 
 | Virtual time | Event |
 |---|---|
-| 259.8 ms | First timeout. Master sends `0x5555` on SPI0 and QSPI. Each slave's shift register is still at its reset value, so the master receives `0x0000` and the slave sets UNDES. Each slave's handler sees `0x5555` and writes `0xFFF1` to TDR. It goes straight into the empty shift register (TDRE stays set) and waits there. Nothing is transmitted until the master clocks again. |
-| 460.8 ms | Second timeout (201 ms later). Master sends `0x5555` again and clocks out `0xFFF1` from both slaves. The master prints "Slave 0 responded DSP ready" and "Slave 1 responded DSP ready". |
+| 308.8 ms | First timeout. Master sends `0x5555` on SPI0 and QSPI. Each slave's shift register is still at its reset value, so the master receives `0x0000` and the slave sets UNDES. Each slave's handler sees `0x5555` and writes `0xFFF1` to TDR. It goes straight into the empty shift register (TDRE stays set) and waits there. Nothing is transmitted until the master clocks again. |
+| 509.8 ms | Second timeout (201 ms later). Master sends `0x5555` again and clocks out `0xFFF1` from both slaves. The master prints "Slave 0 responded DSP ready" and "Slave 1 responded DSP ready". |
 
 So the missing piece was peripheral semantics, not board wiring. Specifically: a transmit register that only loads the shift register, full-duplex exchange driven by the master's clock, and slave underrun behaviour. The SPI links themselves are one labelled assumption (`SPI_LINK_MAP`: master SPI0 ↔ slave A, QSPI ↔ slave B). The firmware's "Slave 0"/"Slave 1" naming supports two separate links, but not which physical slave is on which. A test (`COBALITE_STOCK_TESTS=system`, about 4 minutes) checks the exact frames.
 
@@ -198,11 +198,59 @@ Where PD10 and PA1 come from on the board (a master timer or audio-interface pin
 
 | Patch | Result (note 60, 500 ms) |
 |---|---|
-| default after boot ("Riser Pad ATSQ") | mostly an envelope-shaped DC level, little pitch content in the first 0.5 s; consistent with a pad whose filter starts almost closed |
+| default after boot ("Riser Pad ATSQ") | a slow riser. Almost silent for the first half second (−87 dBFS at 0.25 s), then it climbs to about −25 dBFS over two seconds, at 523 Hz (the patch plays an octave up) with detuned partners at 516 and 527 Hz, more harmonics as it opens, and a rhythmic level pattern about three times a second. A 0.5 s note only catches the silent start, which is what the first capture showed. |
 | program 20 | clear harmonic tone, fundamental 261.6 Hz with harmonics at 523, 785 Hz…, pitch glide into the note over ~150 ms, peak about −20 dBFS |
-| program 5 | the master reads address 0x000000C8 (a NULL pointer + 0xC8) at 0x436A2A when the note starts. On the chip that is the start of flash, Modal's bootloader, which is not in the update file. The run stops there rather than guess the value. |
+| program 5 | stops at a read of the bootloader (a stock-firmware quirk, see "Voices, tuning and the null velocity table"); with labelled stand-in bytes it plays a two-voice unison at 131 Hz, peak −4 dBFS |
 
-Not done yet: checking pitch accuracy across notes, comparing against a recording from real hardware, and longer notes (the default patch's sweep needs several seconds).
+### Voices, tuning and the null velocity table
+
+Probes run through `tools/h3_fork_server.py` (forked snapshots after a normal boot).
+
+**Voice allocation.** The synth has eight voices: 0–3 on slave A, 4–7 on slave B. The master sends every note packet to **both** slaves, with the voice number in the low nibble of the status byte (`09 90 30 64` is voice 0, `09 94 34 64` voice 4). Each slave plays only its own four. Successive notes alternate between the slaves: 0, 4, 1, 5, 2, 6, 3, 7. A ninth held note steals voice 0. With nine notes held on program 20, all eight voice slots carry signal in both slaves' SPI streams.
+
+**Tuning.** For nine notes across seven octaves on the default patch, the frequency each slave stores for its oscillator (voice structure +0x48) equals twelve-tone equal temperament at A = 440 Hz to within 0.001 cent. The phase increment (+0x50) is that frequency divided by exactly 48,000. The codec actually runs at 48,003.8 Hz (PCK2 and the codec PLL), so sounding pitch is +0.14 cent sharp, far below anything audible.
+
+**Transposition is per patch.** With the default patch, MIDI note 60 reaches the slaves as note 72. With program 20 it reaches them as note 60.
+
+**The null velocity table (stock-firmware quirk).** The master's note-on code for voice modes other than plain poly (mode byte 0x204019AC ≠ 1; program 5 has mode 2 with two voices per note) looks up velocity in a table of 16-bit values through the pointer at 0x2043B924. **Nothing in the image ever writes that pointer.** It is loaded at 17 places and stored at none, by literal or by base-plus-offset, and it sits in zero-initialised RAM. So the code reads the 16-bit value at address 2 × velocity. On the chip, address 0 mirrors the start of flash, so the read succeeds and returns part of **Modal's bootloader vector table**. The result goes to a per-voice velocity value (0x20414E4C) and a scaled copy (0x20414E5C).
+
+The bootloader is not in the update files, so the emulator stops at that read under both board profiles. `BootMemory.experiment_bytes` lets a labelled experiment supply stand-in bytes; no board profile sets it. With a stand-in table (handler entries 0x00400001; the high half 0x0040 follows from the bootloader living at 0x400000–0x40FFFF) and an odd velocity, so that the read lands on a high half, program 5 makes exactly two such reads. It plays one voice on each slave (voices 0 and 4) at 131 Hz.
+
+What this means for Cobalite: in those voice modes, velocity response on a real unit depends on bootloader bytes. For odd velocities the value is very likely 0x0040; for even velocities it is the low half of a handler address.
+
+Not done yet: comparing against a recording from real hardware.
+
+## Delay calibration (timing fix)
+
+All three images contain ASF's busy-wait routine `portable_delay_cycles` (`dmb sy; subs r0, #1; bne`), copied to RAM at start-up. ASF does not count that loop as three instructions. It calibrates one iteration as a fixed number of CPU cycles, and the firmware calls it with ASF's own constants:
+
+| Image | Constant | ASF formula | Meaning |
+|---|---|---|---|
+| master | 0x4D2B25 | ceil(100 ms × 300 MHz / 5932) | `delay_ms(100)` |
+| master | 0x7B784 | ceil(10 ms × 300 MHz / 5932) | `delay_ms(10)` |
+| master | 0x3DBC2 | ceil(5 ms × 300 MHz / 5932) | `delay_ms(5)`: after each EEPROM page write (the 24CM01's write cycle) |
+| master | 0x18B1B | ceil(2 ms × 300 MHz / 5932) | `delay_ms(2)`: between name messages to the panel |
+| panel | 0x82CA25 | ceil(1000 ms × 120 MHz / 14000) | `delay_ms(1000)` |
+
+Until now the emulator charged three cycles per iteration, so every `delay_ms` on the master and slaves ran 1.98× too fast, and on the panel 4.7× too fast. The CPU loop now charges 5.932 cycles per iteration on the SAM E70 roles and 14 on the SAM4E (`cpu.delay_cycles`), and still skips whole iterations up to the next event, so the fix costs no host time.
+
+Consequences:
+- The panel's display start-up delays now take their real time. Its SysEx to the master leaves at about 310 ms instead of 71 ms.
+- The master's start-up delays push every later event out. The strict-board stops are at the same PCs with larger cycle counts (master 32,585,331; slave 30,050,562). The recorded files now use a 40 M limit.
+- The "instruction" counts in reports are virtual CPU cycles: instructions plus the calibration (`delay_calibration_cycles`).
+- Times quoted elsewhere on this page from earlier runs (the panel ↔ master table, factory-init durations) were measured before this fix and are too early.
+
+Normal boot re-measured with calibrated delays (from the saved post-factory-init state):
+
+| Virtual time | Event |
+|---|---|
+| 308.8 ms | first `0x5555` to each slave, answered `0x0000` |
+| 331.9 ms | panel's SysEx starts arriving at the master |
+| 509.8 ms | second `0x5555`, answered `0xFFF1`; "Slave 0/1 responded DSP ready" by 520 ms |
+| 524 ms | master's first bytes to the panel; "Sending patch names to panel..." (one name every 2 ms) |
+| 1.54 s | "Sending Seq names to panel..." |
+| 1.74 s | "Sending FX names to panel..." |
+| 3.05 s | "Sending WholeSynthIsReady"; the audio block pipeline starts and runs without loss |
 
 ## Emulator fault found in this pass: Unicorn IT-block bug
 
@@ -343,7 +391,6 @@ PA1's source, the content of audio samples, MIDI input, panel controls, I2C devi
 ## Next concrete tasks
 
 1. **Compare with real hardware.** Record the same patch and note from a real Cobalt8M and compare pitch, envelope and spectrum with the emulator's capture. Sweep notes to check tuning.
-2. **Repeat the first-boot run** with timed UARTs, and confirm the panel shows its post-reset screen and the master writes its "formatted" flag without faults (about 50 minutes on the host).
-3. **Find PA1's source** on the slaves (a timestamped input; the master does not drive it).
-4. **Panel inputs (H3.4)**: map the GPIO pins and ADC channels the panel main loop reads to physical controls; `board.pins_assumed` lists every pin read.
-5. **Speed.** A virtual second of all four processors costs about 8 minutes on the host. Most of that is the per-instruction code hook; batching instructions between events would help most.
+2. **Find PA1's source** on the slaves (a timestamped input; the master does not drive it).
+3. **Panel inputs (H3.4)**: map the GPIO pins and ADC channels the panel main loop reads to physical controls; `board.pins_assumed` lists every pin read.
+4. **Speed.** A virtual second of all four processors costs about 8 minutes on the host. Most of that is the per-instruction code hook; batching instructions between events would help most.
