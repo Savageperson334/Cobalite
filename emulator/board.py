@@ -17,6 +17,25 @@ Nothing about the Cobalt8M circuit board is verified. Two profiles exist:
            * SLAVE_STRAP: the slave firmware reads PC11 once at start-up (inverted, stored at 0x20400D4C), which
              is very likely its slave index. Slave instance A is given PC11 = 1 (pull-up default, index 0) and
              instance B PC11 = 0 (index 1). Which physical slave is which is unknown.
+           * CODEC_SGTL5000: master TWIHS0 address 0x0A is an NXP SGTL5000 codec (evidence and register model in
+             peripherals/i2c_devices.py: the master writes the SGTL5000 power-up sequence to that address).
+           * CODEC_MCLK_PCK2: the codec's SYS_MCLK is the master's PCK2 output (PB3, peripheral B). Evidence: the
+             master enables PCK2 (480 MHz / 41 = 11.707 MHz) just before the codec set-up, and the PLL_CTRL value
+             it writes (0x865C: 16 + 1628/2048) turns exactly that input into 196.62 MHz, the SGTL5000's
+             48 kHz-family PLL target of 196.608 MHz. Used only to report and time the codec's audio clocks.
+           * CODEC_I2S_SSC: the codec's I2S bit clock and LRCLK drive the master SSC's RK and RF pins, and its data
+             output (silence: every received word is 0) drives RD. Evidence: the master muxes PA22 to RK and PA10
+             to RD, sets its SSC receiver to take the clock from RK and start a 32-bit word on each RF edge, and
+             sets the codec to I2S master with 64 bit clocks per frame and 32-bit slots (I2S_CTRL 0x0083).
+           * EEPROM_BLANK: master TWIHS0 addresses 0x50/0x51 are a 1-Mbit 24CM01-type EEPROM that starts blank
+             (0xFF), as on a newly built board. The firmware then takes its own first-boot path ("UNUSED FLAG
+             FOUND! DOING FACTORY INIT..."). Model: peripherals/i2c_devices.py.
+           * FLASH_DATA_BLANK: on the M7 roles the on-chip flash after the firmware image, up to 0x500000, starts
+             erased (0xFF) and the EEFC page commands the firmware uses (erase pages, write page) change it. On a
+             real unit it holds the owner's sequences. Model: peripherals/eefc.py FlashData.
+           * USB_NO_HOST: the panel's USB device port (UDP) has no host attached, so it never sees a bus reset
+             or any endpoint traffic (peripherals/udp.py).
+           * GPIO_PD10 (a System link): master PD10 drives PD10 on both slaves (evidence in system.py).
 Results obtained with `assumed` are exploratory and are never recorded as stock behaviour without that label.
 """
 from __future__ import annotations
@@ -31,6 +50,14 @@ ASSUMPTIONS = {
     'MISO_IDLE_HIGH': 'SPI receive data reads 0xFF (no device driving MISO)',
     'ANALOG_MIDSCALE': 'ADC channels convert to mid-scale 0x800 (controls centred)',
     'SLAVE_STRAP': 'slave index strap PC11: instance A = 1, instance B = 0',
+    'CODEC_SGTL5000': 'master TWIHS0 device 0x0A is an NXP SGTL5000 codec (register model)',
+    'CODEC_MCLK_PCK2': "codec SYS_MCLK is the master's PCK2 output (PB3)",
+    'CODEC_I2S_SSC': 'codec I2S clocks drive master SSC RK/RF; its data output is silence',
+    'NVM_FROM_EMULATION': 'master EEPROM and data flash hold what the stock firmware wrote in an earlier emulated run',
+    'USB_NO_HOST': 'panel USB device port: no host on the cable, so no bus events',
+    'GPIO_PD10': 'master PD10 (toggled once per audio block) drives PD10 on both slaves',
+    'EEPROM_BLANK': 'master TWIHS0 0x50/0x51 is a 1-Mbit 24CM01-type EEPROM, blank (all 0xFF)',
+    'FLASH_DATA_BLANK': 'on-chip flash after the firmware image (to 0x500000) starts erased; EEFC page erase/program modelled',
 }
 
 
@@ -44,6 +71,8 @@ class Board:
     float_low: bool = False
     used: Counter = field(default_factory=Counter)
     pins_assumed: dict = field(default_factory=dict)  # {'PC11': assumption}
+    i2c: dict = field(default_factory=dict)           # {(bus name, 7-bit address): assumption}
+    links: set = field(default_factory=set)           # board-level signal links in force (assumption names)
 
     def pin(self, port: str, pin: int, pullup_enabled: bool):
         """Level of an undriven input pin, or None if unknown."""
@@ -83,8 +112,16 @@ def make(profile: str, role: str, slave_instance: str = 'A') -> Board:
         raise ValueError(f'unknown board profile {profile!r} (strict or assumed)')
     b = Board(f'assumed (slave instance {slave_instance})' if role == 'slave' else 'assumed',
               pullup_high=True, analog_default=0x800, float_low=True)
+    if role == 'panel':
+        b.links.add('USB_NO_HOST')
     if role == 'slave':
         b.pins[('C', 11)] = (1 if slave_instance == 'A' else 0, 'SLAVE_STRAP')
+    if role == 'master':
+        b.i2c[('TWIHS0', 0x0A)] = 'CODEC_SGTL5000'
+        b.i2c[('TWIHS0', 0x50)] = b.i2c[('TWIHS0', 0x51)] = 'EEPROM_BLANK'
+        b.links.add('CODEC_I2S_SSC')
+    if role in ('master', 'slave'):
+        b.links.add('FLASH_DATA_BLANK')
     if role in ('master', 'slave'):
         b.pins[('A', 3)] = (1, 'I2C_PULLUP')
         b.pins[('A', 4)] = (1, 'I2C_PULLUP')

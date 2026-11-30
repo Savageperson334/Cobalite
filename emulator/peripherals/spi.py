@@ -474,15 +474,18 @@ class QSPI(SPICore):
 
 class SPILink:
     """A master SPI/QSPI chip select wired to a slave SPI model on another processor. Frames are exchanged at
-    the end of each master transfer; the slave's state changes immediately, which on another processor is
-    visible from its next instruction boundary (at most one System quantum later)."""
+    the end of each master transfer. Inside a System, the slave's processor is first brought up to the
+    master's current time (before_exchange), so what the slave loaded beforehand is what goes out."""
 
     def __init__(self, name, master: SPICore, slave: SPICore, chip_select: int = 0):
         self.name, self.master, self.slave, self.chip_select = name, master, slave, chip_select
         self.log = []
+        self.before_exchange = None      # System.sync hook: bring the slave's processor up to this moment
         master.link = self
 
     def exchange(self, mosi_word):
+        if self.before_exchange is not None:
+            self.before_exchange()
         miso = self.slave.slave_frame(mosi_word)
         if len(self.log) < 4096:
             self.log.append((self.master.machine.cpu.count, mosi_word, miso))

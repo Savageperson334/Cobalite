@@ -11,15 +11,17 @@ Against [the H3/H4 plan](../docs/CLAUDE_EMULATOR_PLAN.md). Inputs: the owner's t
 | H3.2 panel startup peripherals | **Done for start-up.** Clocks, flash controller and user signature, watchdog, GPIO, MPU, caches, SysTick, NVIC and **exception entry/return**, UARTs, ADC, PWM, timer/counters and SPI are modelled. The panel runs its main loop with interrupts. |
 | H3.3 stock OLED output | **Reached.** The original panel firmware initialises the display and draws its own screens; the emulator decodes them from the SPI traffic the firmware generates. See below. |
 | H3.4 input and navigation | Not started; GPIO/ADC input paths are identified (below). |
-| H3.5 master and slaves | **Handshake complete.** All four processors run together on one virtual clock (`python -m emulator system stock`). The panel's start-up message reaches the master over UART4. The master finds both slaves over SPI and prints "Slave 0/1 responded DSP ready", purely from modelled SPI semantics with no injected words (see "The SPI handshake" below). The master then stops at its first I2C transfer to device 0x0A (not modelled). |
-| H3.6 audio | Path identified from the slave firmware (below); no samples yet. |
+| H3.5 master and slaves | **Start-up runs end to end into factory init.** All four processors run on one virtual clock (`python -m emulator system stock`). The panel and master exchange their start-up messages, and the master finds both slaves over SPI ("Slave 0/1 responded DSP ready", from modelled SPI semantics only). With the assumed board (SGTL5000 codec, blank EEPROM, blank data flash) the master then resets the codec and runs its own first-boot factory init: EEPROM erase, default patches, sequences in on-chip flash. Meanwhile the panel shows "DO NOT POWER OFF / Factory reset in progress...". |
+| H3.6 audio | **The block pipeline runs from stock code.** In a normal boot the codec's I2S clock paces the master's SSC. Each 256-word SSC block toggles master PD10 (assumed link to the slaves). Each slave arms one 2 KB SPI transmit block per edge, and the master clocks it in over SPI0/QSPI. In 3.5 s of virtual time that is 564 blocks on every channel, lossless and in lockstep. Sample content is not examined yet (no notes are played; the codec input is silence). |
 
 ## Headline: the panel draws its own screens
 
 `python -m emulator display stock` runs the original panel image, decodes the bytes it sends to the display, and writes each distinct frame as a PNG in `cobalt_work/`.
 
 - **Erased user signature (default):** the panel shows **"ERROR: / Incorrect Firmware / Please contact support"** (551 lit pixels) and sends nothing to the master. This is the product gate the all8 project describes: the panel checks the factory user signature and refuses to start without a valid product byte.
-- **Synthetic Cobalt8M signature** (`research/fixtures/synthetic-cobalt8m-signature.json`: only byte 0x0C = 0x19 "Cobalt" and byte 0x04 = 0x02 "8M" set, everything else erased; field meanings from all8's public notes): the gate passes. The panel sends **`03 04 F0 01 01 00` to the master on UART1** (its start-up handshake), waits, and then shows **"BOOT ERROR! / Please reboot..."** (337 lit pixels). That is the correct behaviour of a panel with no master attached. The next step is the inter-processor link.
+- **Synthetic Cobalt8M signature** (`research/fixtures/synthetic-cobalt8m-signature.json`: only byte 0x0C = 0x19 "Cobalt" and byte 0x04 = 0x02 "8M" set, everything else erased; field meanings from all8's public notes): the gate passes. The panel shows its start-up splash, **"COBALT8M / v2.1"** with a progress bar (670 lit pixels). It sends the master a SysEx, **`F0 00 21 07 19 7B 02 F7`** (Modal's manufacturer ID 00 21 07, product 0x19 Cobalt, command 0x7B), as three USB-MIDI-style 4-byte packets in COBS framing on UART1: `03 04 F0 02 21 00 05 04 07 19 7B 00 04 06 02 F7 01 00`.
+
+**Correction to earlier rounds.** Earlier versions of this page said the panel sends `03 04 F0 01 01 00` and then shows "BOOT ERROR! / Please reboot...". Both were **emulator faults**, caused by a Unicorn 2.1.4 bug (see "Emulator fault found in this pass" below). The panel's SysEx copy loop dropped the byte 0x21, and the master, still waiting for the end of the SysEx, never answered.
 
 Both screens are produced entirely by stock code: the firmware's font and layout, its SPI driver and DMA, its display initialisation. The emulator only decodes the controller protocol. Both are regression tests (pixel hashes; the second runs with `COBALITE_STOCK_TESTS=full`).
 
@@ -38,7 +40,7 @@ Under the earlier `FLOAT_LOW` guess for PA3 it then printed `I2C Sync test faile
 
 | Link | Evidence | Status |
 |---|---|---|
-| panel UART1 ↔ master UART4 | panel 500,000 baud; master UART4 520,833 baud (CD 18 at 150 MHz, 4.2 % apart, the only near match) | The panel's `03 04 F0 01 01 00` arrives; master UART4 takes one receive interrupt per byte. No reply yet. |
+| panel UART1 ↔ master UART4 | panel 500,000 baud; master UART4 520,833 baud (CD 18 at 150 MHz, 4.2 % apart, the only near match) | Both directions work (see "Panel ↔ master protocol" below). |
 | master UART1, UART3 ↔ slave UART4 | all three at 625,000 baud with receive interrupts on | Assumed UART1 ↔ slave A, UART3 ↔ slave B (`LINK_SLAVE_MAP`). No traffic yet. |
 
 **The slaves are found over SPI, not UART.** The master waits in a loop (with a timeout) for a flag at 0x20402E08. Two interrupt handlers set it:
@@ -47,6 +49,53 @@ Under the earlier `FLOAT_LOW` guess for PA3 it then printed `I2C Sync test faile
 - When both have answered, a routine reconfigures SPI0/QSPI interrupts and sets the flag.
 
 The master's SPI0 and QSPI are SPI masters; each slave's SPI0 is an SPI slave (MR bit 0 clear). The master's enabled interrupts during start-up are UART1/3/4, TWIHS0, SPI0 and QSPI; no GPIO.
+
+### Panel ↔ master protocol
+
+Both sides use the same framing: **USB-MIDI-style 4-byte event packets** (code index number in the low nibble of byte 0, then three MIDI bytes), each **COBS-encoded** and terminated by 0x00. Encoder and decoder: panel 0x41E724 and UART1 interrupt 0x415FBC; master UART4 interrupt 0x4291BC, which prints "[UART] Missing delimiter!" / "Premature delimiter!" on bad frames. Code index 4/5/6/7 packets carry SysEx, which the master collects until F7 (0x442522).
+
+| Time | From | Bytes on the wire | Meaning |
+|---|---|---|---|
+| 71.3 ms | panel | `03 04 F0 02 21 00 05 04 07 19 7B 00 04 06 02 F7 01 00` | SysEx `F0 00 21 07 19 7B 02 F7`: Modal (00 21 07), Cobalt (0x19), command 0x7B |
+| 459.1 ms | master | `05 0B B0 7F 01 00` | control change, channel 1, CC 127 = 1 |
+
+The master waits in its start-up loop (0x44277C) until that SysEx has been handled (flag 0x204019AE). Then it continues: EEPROM check, factory init. The CC 127 = 1 reply makes the panel draw its own **"DO NOT POWER OFF / Factory reset in progress..."** screen with an animated progress mark.
+
+**Factory init completes.** In a full run (about 5.9 s of virtual time, 50 minutes on the host) the master prints:
+- "Writing production seq names...", "SEQ INIT COMPLETE";
+- "Init FX...", "FX init start", "FX init end";
+- "Init QR...", "Init Globals...";
+- "Sending patch names to panel...".
+
+It sets the EEPROM flag at 0x1FFFF to 1 and sends the panel CC 127 = 2 followed by the names. In that first-boot run, made before UART transmit was timed, the panel then wrote outside its RAM in its patch-name handler (0x41E360). The master's messages were well formed. The panel was flooded by an untimed burst (see "Timed UART transmit" below). The first-boot run has not been repeated since that fix.
+
+**Normal boot (second power-up).** Starting from the state saved after factory init (`--nvm`), the master skips factory init. Right after "Slave 0/1 responded DSP ready" it prints "Sending patch names to panel... Done", "Sending Seq names to panel... Done", "Sending FX names to panel... Done" and "Sending WholeSynthIsReady" (about 43 KB to the panel by 1.8 s). The panel keeps its "COBALT8M v2.1" splash with the progress bar moving. Then the firmware itself sets up the codec and starts the audio clock:
+- codec: PLL mode, I2S master, 32-bit slots, 64 bit clocks per frame;
+- Fs = 48,003.8 Hz;
+- SSC running at 96,007.6 words per second, with XDMAC channels 0 and 1 serving it.
+
+After "WholeSynthIsReady" the panel starts its USB device port (PMC_USB, PMC_FSMR, UDP). The assumed board models it with no host attached (`USB_NO_HOST`).
+
+**The audio block pipeline, running** (normal boot, 3.5 s of virtual time, `GPIO_PD10` link):
+
+| Channel | Blocks | Bytes |
+|---|---:|---:|
+| master XDMAC 0/1: SSC transmit/receive (codec) | 564 | 578,452 / 578,448 |
+| master XDMAC 2/3: SPI0 transmit/receive (slave A) | 564 | 1,155,072 |
+| master XDMAC 4/5: QSPI transmit/receive (slave B) | 564 | 1,155,072 |
+| slave A XDMAC 0: SPI0 transmit (armed by each PD10 edge) | 564 | 1,155,072 |
+
+PD10 changes level every 2.66 ms (565 edges in total, counting the initial level). The SSC moves 96,007.6 words per second with no transmit underrun.
+
+Two emulator fixes made this exact:
+1. **Processor sync.** The System now steps every processor to absolute target times. The SPI and GPIO links bring the receiving slave up to the master's current time before an edge or a frame arrives. Before this, the slave armed each block a quantum late, the master had already clocked frames, and about 35 % of blocks were lost.
+2. **Timed UART transmit.** Characters take 10 bit-times at the configured baud. Before this, the master emptied its whole transmit buffer at once, and the panel received about 64 bytes per 10 µs instead of one per 19 µs. Its receive interrupt starved its main loop, its packet ring overflowed, and a corrupted name message made it write outside its RAM. That is also the likely cause of the panel fault in the first-boot run above.
+
+**Saved state for later runs.** `python -m emulator system stock --ms N --nvm cobalt_work/nvm` loads the master's EEPROM and data flash from that folder if it holds a state saved from the same master image, and saves them at the end. After one complete factory init, later runs can start from what the firmware itself wrote (assumption `NVM_FROM_EMULATION`). The files contain Modal's default patches and sequences, so they stay in the ignored `cobalt_work/`.
+
+**First boot (assumed blank EEPROM).** The master reads EEPROM byte 0x1FFFF. If it is not 1, it prints "UNUSED FLAG FOUND! DOING FACTORY INIT...", then "[EEPROM] Erasing... Done." after writing all 512 pages (about 1.5 s of virtual time), then "Init Patches..." while it writes the default patches. Those are 500 patches of 128 bytes from tables at 0x44E92C and 0x46C24C, two per 256-byte page with a 5 ms wait after each page, about 2.5 s of virtual time.
+
+Then comes "Init Seqs...". The sequences live in the master's **own on-chip flash**. It cleans the D-cache, erases 0x49C000–0x4FFFFF with EEFC Erase Pages (16 pages of 512 bytes per command), then prints "Writing production seq data..." and "Writing init seq data..." while it programs 512-byte pages (`FLASH_DATA_BLANK` model). Next it suspends XDMAC channels 0 and 1, the SSC streams (XDMAC_GRWS, modelled), for the rest of the sequence work. The remaining stages, from the firmware's strings, are "Init FX...", "Init QR...", "Init Globals...", "Done" and "Sending Seq names to panel...".
 
 ### The SPI handshake (traced from the firmware, reproduced in the emulator)
 
@@ -59,8 +108,8 @@ The causal chain, as the emulator now runs it:
 
 | Virtual time | Event |
 |---|---|
-| 254.8 ms | First timeout. Master sends `0x5555` on SPI0 and QSPI. Each slave's shift register is still at its reset value, so the master receives `0x0000` and the slave sets UNDES. Each slave's handler sees `0x5555` and writes `0xFFF1` to TDR. It goes straight into the empty shift register (TDRE stays set) and waits there. Nothing is transmitted until the master clocks again. |
-| 455.8 ms | Second timeout (201 ms later). Master sends `0x5555` again and clocks out `0xFFF1` from both slaves. The master prints "Slave 0 responded DSP ready" and "Slave 1 responded DSP ready". |
+| 259.8 ms | First timeout. Master sends `0x5555` on SPI0 and QSPI. Each slave's shift register is still at its reset value, so the master receives `0x0000` and the slave sets UNDES. Each slave's handler sees `0x5555` and writes `0xFFF1` to TDR. It goes straight into the empty shift register (TDRE stays set) and waits there. Nothing is transmitted until the master clocks again. |
+| 460.8 ms | Second timeout (201 ms later). Master sends `0x5555` again and clocks out `0xFFF1` from both slaves. The master prints "Slave 0 responded DSP ready" and "Slave 1 responded DSP ready". |
 
 So the missing piece was peripheral semantics, not board wiring. Specifically: a transmit register that only loads the shift register, full-duplex exchange driven by the master's clock, and slave underrun behaviour. The SPI links themselves are one labelled assumption (`SPI_LINK_MAP`: master SPI0 ↔ slave A, QSPI ↔ slave B). The firmware's "Slave 0"/"Slave 1" naming supports two separate links, but not which physical slave is on which. A test (`COBALITE_STOCK_TESTS=system`, about 4 minutes) checks the exact frames.
 
@@ -79,9 +128,45 @@ Configuration seen at run time (snapshot after the handshake):
 | master | PB3 | peripheral B = **PCK2** (programmable clock output; datasheet pin table). PCK2 = UPLL 480 MHz / 41 = **11.707 MHz** (PMC_PCK2 0x283; the UTMI PLL is 480 MHz with a 12 or 16 MHz crystal). |
 | master | PA1 | PIO input |
 
-**The master toggles its own PD10 once per audio block.** The master's XDMAC interrupt handler (IRQ 58, vector 0x42A741) checks for channel 0's end of block. It then calls 0x42A664, which reads PD10's level and drives it to the opposite level (SODR/CODR 0x400). That routine then points XDMAC channels 3 and 5 at a double buffer at 0x2045B800/+0x800 and enables channels 2–5: SPI0/QSPI transmit and receive, to clock the slaves' blocks in. The slaves' PD10 handler reacts to **either edge** and arms its SPI0 transmit DMA from its own double buffer. A once-per-block toggle on the master matches an any-edge handler on the slaves. Master PD10 → slave PD10 is therefore the likely wiring. It is still **not assumed**: no link is modelled, and nothing here drives a slave pin from a master output. PA1's source is not found. The master never drives PA1, and none of the master's outputs found so far behaves like a timing reference.
+**The master toggles its own PD10 once per audio block.** The master's XDMAC interrupt handler (IRQ 58, vector 0x42A741) checks for channel 0's end of block. It then calls 0x42A664, which reads PD10's level and drives it to the opposite level (SODR/CODR 0x400). That routine then points XDMAC channels 3 and 5 at a double buffer at 0x2045B800/+0x800 and enables channels 2–5: SPI0/QSPI transmit and receive, to clock the slaves' blocks in. The slaves' PD10 handler reacts to **either edge** and arms its SPI0 transmit DMA from its own double buffer. A once-per-block toggle on the master matches an any-edge handler on the slaves. Master PD10 → slave PD10 is therefore the likely wiring. The strict board has no such link. The assumed board adds it as `GPIO_PD10`, and with it the whole block pipeline runs (see "The audio block pipeline, running"). PA1's source is not found. The master never drives PA1, and none of the master's outputs found so far behaves like a timing reference.
 
 **What starts the block clock.** Master XDMAC channel 0 must complete a block, and it is paced by the audio interface. Before that, the master configures PCK2 (11.707 MHz on PB3) and writes I2C device 0x0A register 0x0004. That is consistent with an audio codec taking PCK2 as its master clock. For example, the SGTL5000's I2C address is 0x0A and its CHIP_CLK_CTRL register is at 0x0004. This is a hypothesis; the device is not modelled.
+
+### The master's audio interface: SGTL5000 codec, PCK2 master clock, SSC
+
+**I2C device 0x0A is an NXP SGTL5000 stereo codec.** The evidence is unambiguous:
+- The master's start-up routine (0x411174) writes the SGTL5000 power-up sequence register by register. In order: LINREG_CTRL 0x006C, REF_CTRL 0x01F3, LINE_OUT_CTRL 0x0F22, SHORT_CTRL 0x4446, ANA_CTRL 0x0137, PLL_CTRL 0x865C, ANA_POWER 0x47FF, DIG_POWER 0x0073, LINE_OUT_VOL, CLK_TOP_CTRL (read-modify-write), CLK_CTRL 0x000B, I2S_CTRL, PAD_STRENGTH, SSS_CTRL, ADCDAC_CTRL, DAC_VOL, ANA_HP_CTRL, ANA_ADC_CTRL, MIC_CTRL, ANA_CTRL.
+- Registers and values are 16-bit, sent to address 0x0A, which is the SGTL5000's I2C address with CTRL_ADR0_CS low.
+- It first polls CHIP_ID until it reads non-zero.
+- Its write routine (0x411050) keeps a copy of CHIP_ANA_CTRL. This sequence and that habit match the open-source Teensy Audio Library's SGTL5000 driver.
+- Before that, a reset routine (0x4110B4) writes 23 registers from a table at 0x44CE90. They are exactly the SGTL5000 power-on defaults listed in NXP's Linux driver.
+
+**Master clock.** Just before the codec set-up, the master sets PMC_PCK2 to 0x283: UTMI PLL (480 MHz) divided by 41 = **11.707 MHz**, output on PB3 (peripheral B = PCK2). It then programs the codec's PLL with PLL_CTRL 0x865C (16 + 1628/2048). That multiplier turns exactly 11.707 MHz into **196.62 MHz**, the SGTL5000's PLL target of 196.608 MHz for the 48 kHz family. So the actual sample rate is **≈ 48,003.8 Hz**, and PCK2 is almost certainly the codec's SYS_MCLK.
+
+**I2S.** The master passes I2S_CTRL = 0x0083. That makes the codec I2S **master**, with 64 bit clocks per frame, 32-bit slots, I2S format, LRALIGN and LRPOL set.
+
+**SSC** (decoded from the firmware's SSC driver calls at 0x443C2A):
+
+| Register | Value | Meaning |
+|---|---|---|
+| RCMR | 0x1F000722 | clock from the RK pin; a word starts on any RF edge |
+| RFMR | 0x9F | 32-bit words, MSB first |
+| TCMR | 0x1F000101 | transmit clock = receive clock; transmit starts with receive |
+| TFMR | 0x9F | 32-bit words, MSB first |
+
+That is stereo I2S in 32-bit slots. The master's pin mux puts PA22 on RK and PA10 on RD.
+
+**DMA.** XDMAC channel 0 is SSC transmit (PERID 32): 256 32-bit words per block from a double buffer at 0x2045B000/+0x400, through a circular linked list. Channel 1 is SSC receive (PERID 33). One block is 128 stereo frames, about **2.67 ms** (375 blocks per second). The XDMAC interrupt handler toggles PD10 once per channel-0 block.
+
+Modelled under the assumed board, each a labelled assumption:
+
+| Assumption | Model |
+|---|---|
+| `CODEC_SGTL5000` | register file with sourced reset values, PLL lock status, a clock report; reads of undocumented registers stop the run |
+| `CODEC_MCLK_PCK2` | the codec's SYS_MCLK is PCK2 |
+| `CODEC_I2S_SSC` | the codec's bit clock and LRCLK drive SSC RK/RF; received samples are silence (0) |
+
+The SSC model (`peripherals/ssc.py`) times words from that external clock and paces XDMAC with TXRDY/RXRDY. Under the strict board there is no clock, so the SSC and its DMA wait, and say so.
 
 ### Labelled experiment: synthetic edges on slave PD10 and PA1
 
@@ -99,6 +184,24 @@ This confirms the PIO edge model end to end against the stock handlers: ISR read
 - **PA1, edge**: timestamps the edge against SysTick, a timing-synchronisation input.
 
 Where PD10 and PA1 come from on the board (a master timer or audio-interface pin, presumably) is not known.
+
+## Emulator fault found in this pass: Unicorn IT-block bug
+
+The emulator used a `UC_HOOK_MEM_WRITE` hook on SRAM to record which bytes were written. In Unicorn 2.1.4, a memory-write hook on a *conditional store inside a Thumb IT block* leaves stale IT state behind. The next translation block then executes as if it were still inside the IT block, so unconditional instructions can be skipped.
+
+In the stock panel, the SysEx sender (0x4207A0) copies bytes with `ITTE GT; LDRBGT; STRBGT; STRBLE`. On the loop's second pass the `cmp r1, r3` at 0x4207B6 never executed. The third byte of the first packet became 0x00 instead of 0x21, and the SysEx never ended with F7.
+
+Reproduced outside the emulator with bare Unicorn: the same code gives `F0 00 21` without the hook and `F0 00 00` with it.
+
+Fixes:
+1. The write hook is gone. The report's SRAM summary now counts bytes that differ from the 0xA5 fill.
+2. The CPU loop resumes from Unicorn's real PC when a requested stop is ignored inside an IT block. Unicorn does not stop there; the remaining IT instructions execute and are now counted.
+3. Exception entry stacks xPSR with the IT bits cleared.
+
+`emulator/tests/test_cpu_it.py` reproduces the faulty loop: it gives `A\x00C` on the old code and `ABC` now. Every earlier result was re-run:
+- strict stops are unchanged;
+- the assumed-board panel and master stops moved by one instruction;
+- the erased-signature screen is unchanged.
 
 ## Display hardware, as the firmware drives it
 
@@ -124,7 +227,7 @@ Strict board ([cobalt8-2.1-h3-stops.json](cobalt8-2.1-h3-stops.json)): every sto
 | Role | Instructions | Stop |
 |---|---:|---|
 | panel | 48,969 | PIOB input read |
-| master | 16,324,187 | PIOA input read |
+| master | 17,754,007 | PIOA input read (more instructions since UART transmit is timed: the console waits for TXRDY) |
 | slave | 15,222,209 | PIOC input read (PC11: slave index strap) |
 
 Assumed board ([cobalt8-2.1-h3-stops-assumed.json](cobalt8-2.1-h3-stops-assumed.json)):
@@ -132,7 +235,7 @@ Assumed board ([cobalt8-2.1-h3-stops-assumed.json](cobalt8-2.1-h3-stops-assumed.
 | Role | Instructions | Stop |
 |---|---:|---|
 | panel | 20,000,000 | instruction limit (main loop running) |
-| master | 20,000,000 | instruction limit (waiting for the slaves' "DSP ready") |
+| master | 20,000,001 | instruction limit (waiting for the slaves' "DSP ready"; the last stop fell in an IT block, whose remaining instruction executes) |
 | slave A / B | 20,000,000 | instruction limit (idle in the message loop) |
 
 ## Board profiles
@@ -145,6 +248,10 @@ The circuit board is not documented, so input levels are board knowledge. `stric
 - `MISO_IDLE_HIGH`: SPI receive data reads 0xFF.
 - `I2C_PULLUP`: on the M7 roles, PA3/PA4 (TWD0/TWCK0) read 1 when not driven low, as on any I2C bus.
 - `SLAVE_STRAP`: PC11 is 1 on slave A and 0 on slave B.
+- `CODEC_SGTL5000`, `CODEC_MCLK_PCK2`, `CODEC_I2S_SSC`: master TWIHS0 0x0A is an SGTL5000, clocked from PCK2, whose I2S clocks drive the SSC (evidence above).
+- `EEPROM_BLANK`: master TWIHS0 0x50/0x51 is a blank 1-Mbit EEPROM, so the master takes its own first-boot path ("UNUSED FLAG FOUND! DOING FACTORY INIT...").
+- `FLASH_DATA_BLANK`: on the M7 roles, the on-chip flash after the firmware image (to 0x500000) starts erased, and the EEFC page erase/program commands change it. The master keeps its sequences at 0x49C000–0x4FFFFF.
+- `GPIO_PD10`: master PD10 drives PD10 on both slaves (a `System` link; evidence under "PD10 and PA1").
 
 Results under `assumed` are exploratory. The panel screens above rely on PULLUP_HIGH/FLOAT_LOW for start-up pin reads; their content is decided by the user signature.
 
@@ -193,7 +300,9 @@ Instruction limits are enforced at instruction boundaries by the emulator rather
 | PWM | panel | channel storage, duty report, reserved-offset writes recorded |
 | TC (3 channels per block) | all | counts on virtual time via MCK/core ratio; RC/RA/RB compare and overflow interrupts |
 | SPI, QSPI (SPI mode), SPI with PDC (`peripherals/spi.py`) | all | timed full-duplex frames (bits × SCBR at the configured MCK); master and slave mode; slave shift register reset to 0, TDR→shift-register loading, UNDES, OVRES, NSSR, TXEMPTY; WDRBT; `SPILink` between processors; PDC/XDMAC paced by TDRE/RDRF; MISO from board profile when unlinked |
-| TWIHS (I2C) | master/slave | a real transfer stops the run, naming the device address |
+| TWIHS (I2C) master | master/slave | byte-level write/read transfers with internal addresses, START/STOP, TXCOMP/RXRDY/TXRDY/NACK, interrupt line; devices come from the board profile, and a transfer to any other address stops the run |
+| SGTL5000 codec, 24CM01 EEPROM (`peripherals/i2c_devices.py`) | master (assumed board) | see "The master's audio interface"; EEPROM starts blank, page writes wrap, sequential reads wrap |
+| SSC (`peripherals/ssc.py`) | master/slave | word timing from an external RK/RF clock (board link), start conditions RF edge / any edge, transmit clocked by the receiver, THR/RHR, TXRDY/TXEMPTY/RXRDY/OVRUN, XDMAC requests (PERID 32/33); other clock modes stop the run |
 | QSPI serial-memory mode | master/slave | the first instruction frame stops the run, naming the instruction |
 | PIO input change interrupts | all | any edge / rising / falling / level per AIMMR, ELSR, FRLHSR; ISR read-to-clear; level re-assert; PIO clock gating; IRQ = PID |
 | PMC additions | master/slave | CKGR_UCKR/LOCKU (UTMI PLL), PMC_PCKx with PCKRDY and frequency report |
@@ -201,18 +310,21 @@ Instruction limits are enforced at instruction boundaries by the emulator rather
 | Boot memory | master/slave | application mirror at 0x00010000+, flash write-buffer writes recorded |
 | Board profiles | all | strict/assumed as above |
 | OLED decoder (`emulator/display.py`) | panel | SSD1306-family protocol to PNG, no Pillow needed |
-| XDMAC | master/slave | 24 channels, linked-list views 0-3, memory-to-memory; SPI/QSPI channels move one unit per peripheral request (TDRE/RDRF); UART/USART transmit still per microblock; channels on unmodelled peripherals wait |
-| System (`emulator/system.py`) | all four | one virtual clock, 10 µs quanta, serial links between processors |
+| XDMAC | master/slave | 24 channels, linked-list views 0-3, memory-to-memory; SPI/QSPI/SSC channels move one unit per peripheral request; UART/USART transmit still per microblock; read/write suspend (GRS/GWS/GRWS/GRWR); channels on unmodelled peripherals wait |
+| System (`emulator/system.py`) | all four | one virtual clock, 10 µs quanta, serial, SPI and GPIO links between processors; each processor runs to absolute target times, and SPI/GPIO links first bring the receiving processor up to the sender's current time (`sync`), so cross-processor cause and effect is exact to the instruction |
+| EEFC flash data (`FlashData`) | master/slave (assumed board) | page latch, WP/EWP/EPA on the region after the image; commands aimed at the image stop the run |
+| Delay-loop fast-forward (`cpu.py`) | master/slave | the firmware's RAM busy-wait (`dmb; subs r0,#1; bne`) skips whole iterations up to the next event; instruction count, interrupt timing and final state are unchanged (tested) |
 
 ## Not implemented
 
-Cross-chip GPIO wiring (PD10 block clock, PA1 sync), I2C devices (the master stops at device 0x0A), QSPI serial-memory devices, SSC/I2S audio, real UART line timing, CPU cycle timing (instruction counts are not cycles), fault handlers, and anything that writes flash.
+PA1's source, the content of audio samples, MIDI input, panel controls, I2C devices other than the assumed codec and EEPROM, QSPI serial-memory devices, audio sample content (the codec's ADC delivers silence), CPU cycle timing (instruction counts are not cycles), fault handlers, and anything that writes flash.
 
 **Timing caveat found on the way.** The panel raises the OLED data/command line right after writing its third command byte to SPI_TDR, without waiting for TXEMPTY. Whether those bytes reach the display as commands depends on real CPU speed (flash wait states), which instruction-count time cannot resolve. The SPI log keeps both the latches at TDR write time (used by the decoder; it reproduces the known screens) and at frame end, and counts the frames where they differ (`latch_race_frames`).
 
 ## Next concrete tasks
 
-1. **Identify I2C device 0x0A** from the full sequence of register writes the master makes (model it as a labelled board assumption only if the register map is unambiguous), then model SSC and the master's XDMAC channel 0 so the audio block clock comes from the firmware itself.
-2. **Decide the PD10 link** once the master toggles PD10 by itself: a labelled `GPIO_LINK` assumption (master PD10 → slave PD10), kept outside strict mode, with the any-edge evidence above.
-3. **Find PA1's source** (a master or panel output, or an external timing signal).
+1. **Listen to the pipeline.** Record what the master's SSC sends to the codec (`SSC.external['sink']`) and what the slaves send over SPI, then play a note. Panel inputs or MIDI on the panel's UART0 would provide one.
+2. **Repeat the first-boot run** with timed UARTs, and confirm the panel shows its post-reset screen and the master writes its "formatted" flag without faults (about 50 minutes on the host).
+3. **Find PA1's source** on the slaves (a timestamped input; the master does not drive it).
 4. **Panel inputs (H3.4)**: map the GPIO pins and ADC channels the panel main loop reads to physical controls; `board.pins_assumed` lists every pin read.
+5. **Speed.** A virtual second of all four processors costs about 8 minutes on the host. Most of that is the per-instruction code hook; batching instructions between events would help most.

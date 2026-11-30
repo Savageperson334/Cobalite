@@ -209,6 +209,22 @@ class SPITests(unittest.TestCase):
         self.assertFalse(c.enabled, 'block done after the last request')
         self.assertTrue(c.cis & 1)
 
+    def test_xdmac_suspend_and_resume(self):
+        master, slave, link = self.pair(scbr=1)
+        src = 0x20401000
+        master.cpu.uc.mem_write(src, struct.pack('<2H', 0xC1, 0xC2))
+        ch = XDMAC + 0x50
+        self.w(master, XDMAC + 0x30, 1)                               # GRWS: suspend channel 0
+        self.w(master, ch + 0x10, src); self.w(master, ch + 0x14, SPI0 + TDR); self.w(master, ch + 0x20, 2)
+        self.w(master, ch + 0x28, 1 | 1 << 4 | 1 << 11 | 1 << 16 | 1 << 24)
+        self.w(master, XDMAC + 0x1C, 1)
+        master.run(200)
+        self.assertEqual(master.xdmac.ch[0].bytes, 0, 'suspended: no data moves')
+        self.assertEqual(self.r(master, XDMAC + 0x28) & 1, 1)
+        self.w(master, XDMAC + 0x34, 1)                               # GRWR: resume
+        master.run(200)
+        self.assertEqual([f[1] for f in link.log], [0xC1, 0xC2])
+
     def test_xdmac_slave_transmit_waits_for_master_clocks(self):
         master, slave, link = self.pair(scbr=1)
         src = 0x20401000
@@ -289,6 +305,15 @@ class PIOEdgeTests(unittest.TestCase):
         self.m.bus.write(0x400E0614, 4, 1 << 16)                      # PMC_PCDR0: PIOD clock off
         self.w(0x34, 1 << 9)
         self.assertEqual(self.isr(), 0, 'no change detection without the PIO clock')
+
+    def test_driven_output_changes_reach_listeners(self):
+        seen = []
+        self.d.output_listeners.append(lambda pin, level: seen.append((pin, level)))
+        self.w(0x00, 1 << 10); self.w(0x10, 1 << 10)                  # PD10 PIO output (as on the master)
+        self.w(0x30, 1 << 10); self.w(0x30, 1 << 10); self.w(0x34, 1 << 10)
+        self.assertEqual(seen, [(10, 0), (10, 1), (10, 0)], 'reset latch 0 when it starts driving, then each change once')
+        self.d.set_input(11, 1)                                       # an input change is not an output
+        self.assertEqual(len(seen), 3)
 
 
 if __name__ == '__main__':

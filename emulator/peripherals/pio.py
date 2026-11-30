@@ -61,6 +61,7 @@ class PIO(Peripheral):
         self.isr = 0
         self.pad = {}                       # last known pad level per pin (for edge detection)
         self.events = []                    # (time, pin, level, label, detected) for supplied input changes
+        self.output_listeners = []          # callables(pin, level) for driven pad changes (board links)
         role = getattr(getattr(machine, 'image', None), 'role', None) if machine else None
         self.pid = PIDS['sam4e' if role == 'panel' else 'e70'][index]
 
@@ -85,6 +86,9 @@ class PIO(Peripheral):
             new, old = self._known_pad(pin), self.pad.get(pin)
             if new is not None:
                 self.pad[pin] = new
+                if new != old and self.output_listeners and (self.status['PSR'] & self.status['OSR']) >> pin & 1:
+                    for listener in self.output_listeners:
+                        listener(pin, new)
             if not clock or new is None:
                 continue
             bit = 1 << pin

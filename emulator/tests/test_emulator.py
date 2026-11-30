@@ -286,23 +286,44 @@ class StockImageTests(unittest.TestCase):
         s.run(75)        # timed SPI transfers delay the panel's display start-up; the handshake leaves at ~71 ms
         self.assertIsNone(s.stopped)
         panel_link = s.links[0]
-        self.assertEqual([(src, data) for _, src, data in panel_link.log], [('panel', bytes.fromhex('0304f0010100'))])
-        self.assertEqual(s.m['master'].exceptions.taken[16 + 46], 6, 'master UART4 took one interrupt per byte')
+        # Three COBS-framed USB-MIDI packets carrying the SysEx F0 00 21 07 19 7B 02 F7 (Modal 00 21 07, Cobalt 0x19).
+        sent = b''.join(data for _, src, data in panel_link.log if src == 'panel')
+        self.assertEqual(sent, bytes.fromhex('0304f0022100050407197b00040602f70100'))
+        self.assertEqual(s.m['master'].exceptions.taken[16 + 46], 18, 'master UART4 took one interrupt per byte')
         self.assertTrue(s.m['master'].uarts['USART0'].tx.startswith(b'[COBALT8] DSP MASTER is initialising...'))
         self.assertNotIn(b'failed', bytes(s.m['master'].uarts['USART0'].tx))
 
-    @unittest.skipUnless(os.environ.get('COBALITE_STOCK_TESTS') == 'system', 'set COBALITE_STOCK_TESTS=system (about 4 minutes)')
+    @unittest.skipUnless(os.environ.get('COBALITE_STOCK_TESTS') == 'system', 'set COBALITE_STOCK_TESTS=system (about 5 minutes)')
     def test_master_slave_spi_handshake_from_peripheral_semantics(self):
         """No injected words: the first 0x5555 meets an empty slave shift register (0x0000, UNDES); the slave ISR
         loads 0xFFF1; the master's next timed-out 0x5555 (201 ms later) clocks it out."""
         from emulator.system import System
         s = System(STOCK, signature=Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'))
-        s.run(460)
+        while s.time_us < 700_000 and not all(len(l.log) >= 2 for l in s.spi_links):
+            s.run(20)                    # the second frame comes one 201 ms timeout after the first
         for link in s.spi_links:
             self.assertEqual([(a, b) for _, a, b in link.log], [(0x5555, 0x0000), (0x5555, 0xFFF1)], link.name)
         console = bytes(s.m['master'].uarts['USART0'].tx)
         self.assertIn(b'Slave 0 responded DSP ready', console)
         self.assertIn(b'Slave 1 responded DSP ready', console)
+
+    def test_nvm_save_and_load(self):
+        """EEPROM/data-flash state written by the firmware in one run can start a later run."""
+        from emulator.system import System
+        with tempfile.TemporaryDirectory() as tmp:
+            s = System(STOCK)
+            s.m['master'].eeprom.mem[0x1FFFF] = 1
+            s.m['master'].flash_data.mem[0x100] = 0x42
+            meta = s.save_nvm(tmp)
+            self.assertEqual(set(meta['files']), {'eeprom.bin', 'flash_data.bin'})
+            t = System(STOCK)
+            t.load_nvm(tmp)
+            self.assertEqual(t.m['master'].eeprom.mem[0x1FFFF], 1)
+            self.assertEqual(t.m['master'].flash_data.mem[0x100], 0x42)
+            self.assertEqual(t.m['master'].board.used['NVM_FROM_EMULATION'], 1)
+            (pathlib.Path(tmp) / 'eeprom.bin').write_bytes(b'\0' * (1 << 17))
+            with self.assertRaises(ValueError):
+                System(STOCK).load_nvm(tmp)
 
     def test_panel_draws_its_own_screens(self):
         """The stock panel firmware's OLED output, decoded from its SPI traffic, compared by pixel hash."""
@@ -310,9 +331,9 @@ class StockImageTests(unittest.TestCase):
         from emulator.image import load_folder
         from emulator.peripherals import ERASED_SIGNATURE
         cases = [(ERASED_SIGNATURE, 551, '714d984302a1be01', b'')]     # "ERROR: Incorrect Firmware ..."
-        if os.environ.get('COBALITE_STOCK_TESTS') == 'full':           # "BOOT ERROR! Please reboot..."
-            cases.append((Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'), 337,
-                          '6573a1656a56e2cd', bytes.fromhex('0304f0010100')))
+        if os.environ.get('COBALITE_STOCK_TESTS') == 'full':           # start-up splash "COBALT8M v2.1" + progress bar
+            cases.append((Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'), 670,
+                          '073052953aef7643', bytes.fromhex('0304f0022100050407197b00040602f70100')))
         panel = load_folder(STOCK)['panel']
         for sig, lit, digest, uart1 in cases:
             with self.subTest(signature=sig.label):

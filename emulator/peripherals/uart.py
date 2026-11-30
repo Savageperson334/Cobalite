@@ -9,8 +9,12 @@ TXBUFE 11, RXBUFF 12), RHR (+0x18), THR (+0x1C), BRGR (+0x20, CD), and PDC RPR/R
 (+0x100..+0x11C), PTCR (+0x120), PTSR (+0x124).
 
 Semantics and limits:
-  * Transmission is instantaneous: a THR write or an enabled PDC transfer appends bytes to `tx` and TXRDY /
-    TXEMPTY stay set. Real line timing (10 bits per byte at the programmed baud) is not modelled yet.
+  * Transmission is timed (datasheet "Transmitter" section): a THR write moves to the shift register when it
+    is idle (TXRDY stays set) or waits in THR (TXRDY clear); each character takes start + 8 data + parity (if
+    any) + stop bits at the configured baud, converted to core cycles. A character joins `tx` (what a link
+    carries) when its stop bit ends; TXEMPTY is set when THR and the shift register are both empty. If the
+    baud rate cannot be computed yet, characters go out at once (as before). The PDC and XDMAC feed THR one
+    character per TXRDY.
   * The PDC reads transmit data from emulated memory and follows the documented next-pointer chaining.
   * Received bytes come only from `feed()` (a test or a later inter-processor/MIDI model). With nothing
     queued RXRDY stays clear; a PDC receive buffer stays armed.
@@ -49,12 +53,17 @@ class UART(Peripheral):
         self.pdc = {r: 0 for r in (RPR, RCR, TPR, TCR, RNPR, RNCR, TNPR, TNCR)}
         self.pdc_rx = self.pdc_tx = False
         self.tx_at = []        # virtual time of each transmitted byte
+        self.thr_full, self.thr_val, self.shifting, self.shift_val = False, 0, False, 0
+        self.thr_overwrites = 0
 
     # Status and interrupt line ---------------------------------------------------------------------
     def sr(self):
         s = self.errors
         if self.tx_on:
-            s |= TXRDY | TXEMPTY
+            if not self.thr_full:
+                s |= TXRDY
+                if not self.shifting:
+                    s |= TXEMPTY
         if self.rx_ready:
             s |= RXRDY
         if not self.has_pdc:
@@ -80,20 +89,65 @@ class UART(Peripheral):
         self.tx += data
         self.tx_at += [now] * len(data)
 
+    # Transmitter timing ------------------------------------------------------------------------------
+    def _char_cycles(self):
+        baud = self.baud()
+        pmc = getattr(self.machine, 'pmc', None) if self.machine else None
+        mck = pmc.mck_hz() if pmc else None
+        if not baud or not mck:
+            return None
+        core = mck * (2 if pmc.has_pcr and (pmc.reg[0x30] >> 8) & 3 == 1 else 1)
+        bits = 10 + (0 if (self.mr >> 9) & 7 == 4 else 1)
+        return max(1, round(bits * core / baud))
+
+    def _thr_write(self, b):
+        if self.thr_full:
+            self.thr_overwrites += 1             # written while TXRDY was clear: the waiting byte is replaced
+            self.thr_val = b
+        elif self.shifting:
+            self.thr_full, self.thr_val = True, b
+        else:
+            self._start_char(b)
+
+    def _start_char(self, b):
+        cycles = self._char_cycles()
+        if cycles is None:
+            self._send(bytes([b]))
+            return
+        self.shifting, self.shift_val = True, b
+        cpu = self.machine.cpu
+        cpu.at(cpu.count + cycles, self._char_done)
+
+    def _char_done(self):
+        self.shifting = False
+        self._send(bytes([self.shift_val]))
+        if self.thr_full and self.tx_on:
+            self.thr_full = False
+            self._start_char(self.thr_val)
+        self._pdc_tx()
+        self._tx_request()
+        self.update_irq()
+
+    def _tx_request(self):
+        xd = getattr(self.machine, 'xdmac', None) if self.machine else None
+        if xd is not None and self.dma_tx_id is not None and self.tx_on and not self.thr_full:
+            xd.request(self.dma_tx_id)
+
     def _pdc_tx(self):
-        if not (self.pdc_tx and self.tx_on):
+        if not (self.has_pdc and self.pdc_tx and self.tx_on):
             return
         uc = self.machine.cpu.uc
-        while self.pdc[TCR]:
-            n, addr = self.pdc[TCR], self.pdc[TPR]
+        while self.pdc[TCR] and not self.thr_full:
+            addr = self.pdc[TPR]
             try:
-                self._send(bytes(uc.mem_read(addr, n)))
+                b = bytes(uc.mem_read(addr, 1))[0]
             except Exception:
-                raise Trap(f'{self.NAME} PDC transmit from unmapped memory {addr:#010x} ({n} bytes)', self.machine.bus.pc)
-            self.pdc[TPR], self.pdc[TCR] = addr + n, 0
-            if self.pdc[TNCR]:
+                raise Trap(f'{self.NAME} PDC transmit from unmapped memory {addr:#010x}', self.machine.bus.pc)
+            self.pdc[TPR], self.pdc[TCR] = addr + 1, self.pdc[TCR] - 1
+            if self.pdc[TCR] == 0 and self.pdc[TNCR]:
                 self.pdc[TPR], self.pdc[TCR] = self.pdc[TNPR], self.pdc[TNCR]
                 self.pdc[TNCR] = 0
+            self._thr_write(b)
 
     def _pdc_rx(self):
         """Move queued received bytes into the PDC buffer (if armed) or the receive holding register."""
@@ -121,21 +175,22 @@ class UART(Peripheral):
     # XDMAC hooks (SAM E70 ports) -------------------------------------------------------------------
     dma_tx_id = dma_rx_id = None
 
-    def dma_tx(self, data: bytes, width: int):
+    def dma_ready(self, perid):
+        if perid == self.dma_tx_id:
+            return self.tx_on and not self.thr_full
+        return self.rx_on and self.rx_ready
+
+    def dma_put(self, perid, value):
         if not self.tx_on:
             raise Trap(f'{self.NAME}: DMA transmit while the transmitter is disabled', self.machine.bus.pc)
-        self._send(data[::width] if width > 1 else data)
+        self._thr_write(value & 0xFF)
+        self.update_irq()
 
-    def dma_rx(self, n: int) -> bytes:
-        if not self.rx_on:
-            return b''
-        out = bytearray()
-        if self.rx_ready:
-            out.append(self.rhr)
-            self.rx_ready = False
-        while self.rxq and len(out) < n:
-            out.append(self.rxq.popleft())
-        return bytes(out)
+    def dma_get(self, perid):
+        value, self.rx_ready = self.rhr, False
+        self._pdc_rx()
+        self.update_irq()
+        return value
 
     # Registers -------------------------------------------------------------------------------------
     def read(self, offset, size):
@@ -169,6 +224,7 @@ class UART(Peripheral):
                 self.rxq.clear()
             if value & 0x8:
                 self.tx_on = False
+                self.thr_full = False
             if value & 0x10:
                 self.rx_on = True
             if value & 0x20:
@@ -188,7 +244,7 @@ class UART(Peripheral):
         elif offset == 0x1C:
             if not self.tx_on:
                 raise Trap(f'{self.NAME} THR written while the transmitter is disabled', self.machine.bus.pc)
-            self._send(bytes([value & 0xFF]))
+            self._thr_write(value & 0xFF)
         elif offset == 0x20:
             self.brgr = value & self.BRGR_MASK
         elif not self._write_extra(offset, value):

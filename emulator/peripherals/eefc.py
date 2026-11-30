@@ -11,8 +11,16 @@ Signature).
 Modelled commands: STUS 0x14 / SPUS 0x15 (user signature, 512 bytes at the start of the flash address
 space) and STUI 0x0E / SPUI 0x0F (unique identifier, 16 bytes). FRDY falls as soon as a start command is
 written and rises as soon as the stop command is written; real hardware takes some time, which is not
-modelled. A wrong FKEY sets FCMDE and executes nothing. Other commands (programming, erase, GPNVM, lock bits,
-GETD) trap, so nothing ever writes to a model of flash.
+modelled. A wrong FKEY sets FCMDE and executes nothing.
+
+Flash data region (assumed board only, assumption FLASH_DATA_BLANK): the SAM E70 flash after the firmware
+image, up to 0x500000, is modelled as a FlashData store that starts erased (0xFF). The master keeps its
+sequences there (it erases 0x49C000-0x4FFFFF and programs 512-byte pages during factory init). Writes to that
+address space fill the page latch (offset modulo 512); WP (0x01) programs a page (bits can only be cleared:
+flash AND latch), EWP (0x03) erases then programs it, EPA (0x07) erases 4/8/16/32 pages (FARG[1:0]). Every
+command completes at once (no erase/program time). Any of these commands aimed at a page of the firmware
+image, and all other commands (erase all, sector erase, lock bits, GPNVM, GETD), stop the run. Under the strict
+board there is no FlashData and every such command stops the run.
 
 The user signature is per-unit factory data that this project does not have. The default fixture is the
 erased state (all 0xFF), which is what a blank part returns. Any other fixture must be an explicitly
@@ -27,6 +35,8 @@ from dataclasses import dataclass
 from ..bus import Peripheral, Trap
 
 STUI, SPUI, STUS, SPUS = 0x0E, 0x0F, 0x14, 0x15
+WP, EWP, EPA = 0x01, 0x03, 0x07
+FLASH_BASE, PAGE = 0x400000, 512
 FRDY, FCMDE = 0x1, 0x2
 SIGNATURE_BYTES = 512
 UID_BYTES = 16
@@ -65,7 +75,9 @@ class EEFC(Peripheral):
         self.frr = 0
         self.mode = None      # None | 'user_signature' | 'unique_id'
         self.signature, self.uid = signature, uid
-        self.commands = []    # (pc, command, argument) for the ledger
+        self.commands = []    # (pc, command, argument) for the ledger (first 256)
+        self.command_count = 0
+        self.data = None      # FlashData, when the board profile provides one
 
     def read(self, offset, size):
         if size != 4:
@@ -88,7 +100,9 @@ class EEFC(Peripheral):
         if offset != 0x04:
             return False
         key, arg, cmd = value >> 24, (value >> 8) & 0xFFFF, value & 0xFF
-        self.commands.append((self.machine.bus.pc if self.machine else 0, cmd, arg))
+        self.command_count += 1
+        if len(self.commands) < 256:
+            self.commands.append((self.machine.bus.pc if self.machine else 0, cmd, arg))
         if key != 0x5A:
             self.fsr |= FCMDE
             return True
@@ -105,12 +119,17 @@ class EEFC(Peripheral):
             self.mode = None
             self.fsr |= FRDY
             return True
+        if self.data is not None and cmd in (WP, EWP, EPA):
+            self.data.command(cmd, arg)
+            self.fsr |= FRDY
+            return True
         raise Trap(f'unmodeled EEFC command {cmd:#04x} (argument {arg:#x}) at {self.BASE + 4:#010x}',
                    self.machine.bus.pc if self.machine else None)
 
     def describe(self):
         d = super().describe()
-        d.update(signature_fixture=self.signature.label, commands=[{'pc': f'{p:#x}', 'command': f'{c:#04x}', 'argument': f'{a:#x}'} for p, c, a in self.commands])
+        d.update(signature_fixture=self.signature.label, command_count=self.command_count,
+                 flash_data=self.data.describe() if self.data else None, commands=[{'pc': f'{p:#x}', 'command': f'{c:#04x}', 'argument': f'{a:#x}'} for p, c, a in self.commands])
         return d
 
 
@@ -172,4 +191,63 @@ class BootMemory(Peripheral):
     def describe(self):
         d = super().describe()
         d['latch_buffer_writes'] = [f'{o:#x}={v:#x}' for o, _, v in self.latch_writes[:16]]
+        return d
+
+
+class FlashData(Peripheral):
+    """SAM E70 flash between the end of the firmware image and 0x500000 (assumption FLASH_DATA_BLANK)."""
+    NAME = 'flash data'
+    EVIDENCE = 'EEFC chapter (page latch, WP/EWP/EPA); Cobalt 2.1 master factory init programs 0x49C000-0x4FFFFF.'
+    ASSUMPTION = 'FLASH_DATA_BLANK'
+
+    def __init__(self, machine, base, end=0x500000):
+        super().__init__(machine)
+        self.BASE, self.SIZE = base, end - base
+        self.mem = bytearray(b'\xff' * self.SIZE)
+        self.latch = {}
+        self.erased_pages = self.programmed_pages = 0
+        self.touched = set()
+
+    def read(self, offset, size):
+        board = getattr(self.machine, 'board', None)
+        if board is not None:
+            board.used[self.ASSUMPTION] += 1
+        return int.from_bytes(self.mem[offset:offset + size], 'little')
+
+    def write(self, offset, size, value):
+        addr = self.BASE + offset
+        for i in range(size):
+            self.latch[(addr + i) % PAGE] = (value >> (8 * i)) & 0xFF
+        return True
+
+    def _page_offset(self, page):
+        off = FLASH_BASE + page * PAGE - self.BASE
+        if off < 0 or off + PAGE > self.SIZE:
+            raise Trap(f'EEFC command on flash page {page} ({FLASH_BASE + page * PAGE:#x}): outside the modelled '
+                       'data region (it would change the firmware image or unmapped flash)', self.machine.bus.pc)
+        return off
+
+    def command(self, cmd, arg):
+        if cmd == EPA:
+            n = (4, 8, 16, 32)[arg & 3]
+            first = (arg & ~3) & ~(n - 1)
+            for page in range(first, first + n):
+                off = self._page_offset(page)
+                self.mem[off:off + PAGE] = b'\xff' * PAGE
+                self.touched.add(page)
+            self.erased_pages += n
+            return
+        off = self._page_offset(arg)
+        for i in range(PAGE):
+            new = self.latch.get(i, 0xFF)
+            self.mem[off + i] = new if cmd == EWP else self.mem[off + i] & new
+        self.latch = {}
+        self.programmed_pages += 1
+        self.touched.add(arg)
+
+    def describe(self):
+        d = super().describe()
+        d.update(base=f'{self.BASE:#010x}', end=f'{self.BASE + self.SIZE:#010x}', assumption=self.ASSUMPTION,
+                 pages_erased=self.erased_pages, pages_programmed=self.programmed_pages,
+                 pages_touched=len(self.touched))
         return d

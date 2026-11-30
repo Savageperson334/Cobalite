@@ -24,7 +24,7 @@ import heapq
 import re
 from collections import deque
 
-from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_HOOK_MEM_WRITE,
+from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_INVALID,
                      UC_MEM_FETCH_PROT, UC_MEM_FETCH_UNMAPPED, UC_MEM_READ_PROT, UC_MEM_READ_UNMAPPED,
                      UC_MEM_WRITE_PROT, UC_MEM_WRITE_UNMAPPED, UC_MODE_MCLASS, UC_MODE_THUMB, UC_PROT_ALL,
                      UC_PROT_EXEC, UC_PROT_READ, Uc, UcError, arm_const)
@@ -62,7 +62,6 @@ class UnicornCPU:
         self.sram_base, self.sram_size = mem.sram_base, mem.sram_size
         uc.mem_map(self.sram_base, self.sram_size, UC_PROT_ALL)
         uc.mem_write(self.sram_base, bytes([fill]) * self.sram_size)
-        self.sram_written = bytearray(self.sram_size)
         self.fill = fill
         self.mmio = {}
         for base, size in mmio_windows:
@@ -70,7 +69,9 @@ class UnicornCPU:
         uc.hook_add(UC_HOOK_CODE, self._code)
         uc.hook_add(UC_HOOK_MEM_INVALID, self._invalid)
         uc.hook_add(UC_HOOK_INTR, self._intr)
-        uc.hook_add(UC_HOOK_MEM_WRITE, self._sram_write, begin=self.sram_base, end=self.sram_base + self.sram_size - 1)
+        # No UC_HOOK_MEM_WRITE: in Unicorn 2.1.4 a memory-write hook on a conditional store inside a Thumb IT
+        # block leaves stale IT state behind, and the next translation block executes as if it were inside
+        # the IT block (an unconditional compare was skipped in the stock panel). See tests/test_cpu_it.py.
         uc.reg_write(arm_const.UC_ARM_REG_SP, image.sp)
         uc.reg_write(arm_const.UC_ARM_REG_LR, 0xFFFFFFFF)
         self.pc = image.reset & ~1
@@ -78,6 +79,17 @@ class UnicornCPU:
         self.pending = None           # Trap recorded by a callback
         self.mid_instruction = False  # whether that trap happened inside a counted instruction
         self.stop = None              # (kind, value) requested by a hook
+        self.stop_requested_at = None  # address of the instruction at which the code hook asked to stop
+        self.deferred_stops = 0       # stops Unicorn deferred past an IT block (see _code)
+        # Exact fast-forward of the firmware's busy-wait routine `dmb sy; subs r0, #1; bne .-6` (3 instructions
+        # per iteration; master/slave RAM function 0x20400000). Whole iterations are skipped at its loop head,
+        # never past the next scheduled event or the limit, and the instruction count advances by 3 per
+        # skipped iteration, so virtual time, interrupts and the final state are the same as executing it.
+        # The only difference: flags at a boundary inside the loop are those before the skip (the next
+        # `subs` recomputes them; nothing reads them in between).
+        self.delay_loops = set()
+        self.delay_skipped = 0
+        self._last_hooked = None
         self.events = []              # heap of (time, seq, callback)
         self._seq = 0
         self.next_at = None
@@ -124,15 +136,58 @@ class UnicornCPU:
 
     # Hooks -------------------------------------------------------------------------------------------
     def _code(self, uc, address, size, _):
+        if self.stop_requested_at is not None:
+            # Unicorn ignores emu_stop() inside a Thumb IT block: the instruction at which the stop was asked
+            # for executes, and so does the rest of the block. Keep asking; the first request outside the
+            # block takes effect before that instruction. Count provisionally; _resume_point() corrects.
+            self.count += 1
+            self.bus.pc = self._last_hooked = address
+            self.trace.append(address)
+            uc.emu_stop()
+            return
+        if address in self.delay_loops:
+            self._skip_delay(uc, address)
         if self.halt_at is not None and self.count >= self.halt_at:
             self.pc = self.bus.pc = address
             limit = self.limit_at is not None and self.count >= self.limit_at
             self.stop = ('limit', None) if limit and not (self.next_at is not None and self.count >= self.next_at) else ('boundary', None)
+            self.stop_requested_at = address
             uc.emu_stop()
             return
         self.count += 1
         self.pc = self.bus.pc = address
         self.trace.append(address)
+
+    DELAY_LOOP = bytes.fromhex('bff35f8f0138fbd1')        # dmb sy; subs r0, #1; bne .-6
+
+    def _skip_delay(self, uc, address):
+        if bytes(uc.mem_read(address, 8)) != self.DELAY_LOOP:
+            return
+        n = uc.reg_read(arm_const.UC_ARM_REG_R0)
+        if n < 2:
+            return
+        room = n - 1
+        if self.halt_at is not None:
+            room = min(room, (self.halt_at - self.count - 1) // 3)
+        if room > 0:
+            uc.reg_write(arm_const.UC_ARM_REG_R0, n - room)
+            self.count += 3 * room
+            self.delay_skipped += 3 * room
+
+    def _resume_point(self):
+        """After a requested stop, continue from where Unicorn actually stopped. If that is not the instruction
+        at which the stop was requested, the stop was deferred (IT block) and that instruction executed too."""
+        requested, self.stop_requested_at = self.stop_requested_at, None
+        if requested is None:
+            return
+        last, self._last_hooked = self._last_hooked, None
+        real = self.uc.reg_read(arm_const.UC_ARM_REG_PC)
+        if real != requested:
+            self.count += 1                 # the instruction at which the stop was requested executed
+            self.deferred_stops += 1
+            if real == last:
+                self.count -= 1             # the stop took effect here: this one did not execute
+        self.pc = self.bus.pc = real
 
     def _intr(self, uc, intno, _):
         self.stop = ('intr', intno)
@@ -162,10 +217,6 @@ class UnicornCPU:
         self._trap(Trap(f'{kind} {op} at {address:#010x} ({size} bytes{detail})', self.pc))
         return False
 
-    def _sram_write(self, uc, access, address, size, value, _):
-        off = address - self.sram_base
-        self.sram_written[off:off + size] = b'\x01' * size
-
     # Control -----------------------------------------------------------------------------------------
     def _fire_due(self):
         while self.events and self.events[0][0] <= self.count:
@@ -190,7 +241,9 @@ class UnicornCPU:
                 if self.pending is None:
                     self._trap(Trap(f'cpu error: {exc}', self.pc))
             if self.pending is not None:
+                self.stop_requested_at = None
                 break
+            self._resume_point()
             if self.stop is None:
                 self._trap(Trap('emulation stopped without a recorded reason', self.pc))
                 break
@@ -232,6 +285,13 @@ class UnicornCPU:
 
     def sram(self) -> bytes:
         return bytes(self.uc.mem_read(self.sram_base, self.sram_size))
+
+    @property
+    def sram_written(self) -> bytearray:
+        """1 for each SRAM byte that differs from the fill byte. A write of the fill value itself is not seen
+        (a write hook would be exact, but see the note in __init__)."""
+        fill = self.fill
+        return bytearray(0 if b == fill else 1 for b in self.sram())
 
     def written_ranges(self, min_len: int = 1) -> list[tuple[int, int]]:
         return [(self.sram_base + m.start(), m.end() - m.start())

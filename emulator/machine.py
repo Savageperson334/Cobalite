@@ -13,6 +13,10 @@ from .bus import Bus, Trap
 from .cpu import INTR_NAMES, UnicornCPU
 from .exceptions import ExceptionModel
 from . import board as boards
+from .peripherals.i2c_devices import EEPROM24M01, SGTL5000
+from .peripherals.ssc import SSC
+from .peripherals.eefc import FlashData
+from .peripherals.udp import UDP
 from .peripherals import (AFEC, PWM, QSPI, SPI, TC, TWIHS, XDMAC, SPIWithPDC, E70UART, USART, EEFC, BootMemory, ERASED_SIGNATURE, PIO, PMC, SDRAMC, UART, WDT, FlashWindow, Matrix,
                           SDRAMWindow, SystemControl)
 from .peripherals.scs import CPACR, SHCSR, VTOR
@@ -59,6 +63,8 @@ class Machine:
                 self.models.append(self.bus.attach(PWM(self)))
                 self.spi = self.bus.attach(SPIWithPDC(self, 'SPI', 0x40088000, 19))
                 self.models.append(self.spi)
+                if 'USB_NO_HOST' in self.board.links:
+                    self.models.append(self.bus.attach(UDP(self)))
                 for i, base in enumerate((0x40090000, 0x40094000, 0x40098000)):
                     self.models.append(self.bus.attach(TC(self, f'TC{i}', base, [21 + 3 * i + c for c in range(3)], e70=False)))
             else:
@@ -67,8 +73,19 @@ class Machine:
                 for i, (base, pid) in enumerate(((0x400E0800, 7), (0x400E0A00, 8), (0x400E1A00, 44),
                                                  (0x400E1C00, 45), (0x400E1E00, 46))):
                     self.uarts[f'UART{i}'] = self.bus.attach(E70UART(self, f'UART{i}', base, pid))
+                self.twihs = {}
                 for name, base, pid in (('TWIHS0', 0x40018000, 19), ('TWIHS1', 0x4001C000, 20), ('TWIHS2', 0x40060000, 41)):
-                    self.models.append(self.bus.attach(TWIHS(self, name, base, pid)))
+                    self.twihs[name] = self.bus.attach(TWIHS(self, name, base, pid))
+                    self.models.append(self.twihs[name])
+                self.codec = None
+                self.eeprom = None
+                for (bus, address), why in self.board.i2c.items():
+                    if why == 'CODEC_SGTL5000':
+                        self.codec = SGTL5000(self, mclk_source=self._codec_mclk)
+                        self.twihs[bus].attach(address, self.codec)
+                    elif why == 'EEPROM_BLANK':
+                        self.eeprom = self.eeprom or EEPROM24M01(self)
+                        self.twihs[bus].attach(address, self.eeprom)
                 for name, base, first in (('TC0', 0x4000C000, 23), ('TC1', 0x40010000, 26), ('TC2', 0x40014000, 47),
                                           ('TC3', 0x40054000, 50)):
                     self.models.append(self.bus.attach(TC(self, name, base, [first, first + 1, first + 2], e70=True)))
@@ -91,6 +108,13 @@ class Machine:
                     spi = self.spis[name]
                     spi.dma_tx_id, spi.dma_rx_id = tx, tx + 1
                     self.dma_targets[tx], self.dma_targets[tx + 1] = spi, spi
+                self.ssc = self.bus.attach(SSC(self))
+                self.models.append(self.ssc)
+                self.dma_targets[32] = self.dma_targets[33] = self.ssc
+                if self.codec is not None and 'CODEC_I2S_SSC' in self.board.links:
+                    self.ssc.set_external_clock({'name': 'SGTL5000 I2S (assumed CODEC_I2S_SSC)',
+                                                 'frames_per_second': self._codec_frame_rate,
+                                                 'receive': self._codec_adc_word, 'sink': None})
                 self.matrix = self.bus.attach(Matrix(self))
                 self.sdramc = self.bus.attach(SDRAMC(self, self.matrix))
                 self.bus.attach(SDRAMWindow(self, self.sdramc))
@@ -98,14 +122,46 @@ class Machine:
                 windows.append((0x70000000, 0x01000000))
                 self.models.append(self.bus.attach(BootMemory(self, image.data)))
                 windows.append((0x00000000, 0x00400000))
+                if 'FLASH_DATA_BLANK' in self.board.links:
+                    start = 0x410000 + ((len(image.data) + 0xFFF) & ~0xFFF)     # first 4 KiB page after the image
+                    self.flash_data = self.bus.attach(FlashData(self, start))
+                    self.eefc.data = self.flash_data
+                    self.models.append(self.flash_data)
+                    windows.append((start, self.flash_data.SIZE))
             self.models.extend(self.uarts.values())
         self.cpu = UnicornCPU(image, self.bus, windows, fill)
+        if image.role in ('master', 'slave'):
+            self.cpu.delay_loops.add(0x20400000)          # the firmware's RAM busy-wait (verified on each use)
         self.exceptions = None
         if mode == 'h3':
             self.exceptions = ExceptionModel(self, image.memory.prio_bits)
             self.scs.exc = self.exceptions
             self.cpu.on_boundary = self._boundary
         self.ram_regions = [(self.cpu.sram_base, self.cpu.sram_size)]
+
+    def _codec_mclk(self):
+        """SYS_MCLK of the assumed codec: the master's PCK2 while enabled (assumption CODEC_MCLK_PCK2)."""
+        pmc = self.pmc
+        if not pmc.reg[0x08] >> 10 & 1:
+            return None
+        self.board.used['CODEC_MCLK_PCK2'] += 1
+        return pmc.pck_hz(2)
+
+    def _codec_frame_rate(self):
+        """LRCLK rate the assumed codec drives into the SSC (CODEC_I2S_SSC), or None while it drives no clock:
+        it must be I2S master, and in PLL mode the PLL must be powered (ANA_STATUS PLL_LOCKED)."""
+        c = self.codec
+        if not c.reg[0x0006] & 0x80:
+            return None
+        if c.reg[0x0004] & 3 == 3 and (c.reg[0x0030] & 0x0500) != 0x0500:
+            return None
+        fs = c.clocks().get('fs_actual_hz')
+        if fs:
+            self.board.used['CODEC_I2S_SSC'] += 1
+        return fs
+
+    def _codec_adc_word(self):
+        return 0                            # CODEC_I2S_SSC: the codec's data output carries silence
 
     def _display(self):
         if getattr(self, 'spi', None) is None or self.image.role != 'panel':
@@ -150,7 +206,7 @@ class Machine:
             'last_pcs': [f'{a:#x}' for a in cpu.trace],
             'mmio_first_accesses': [a.as_dict() for a in self.bus.ledger[:200]],
             'mmio_summary': self.bus.summary(),
-            'sram': {'fill_byte': f'{self.fill:#04x}', 'bytes_written': sum(cpu.sram_written),
+            'sram': {'fill_byte': f'{self.fill:#04x}', 'bytes_changed_from_fill': sum(cpu.sram_written),
                      'written_ranges_256_plus': [{'start': f'{s:#010x}', 'bytes': n} for s, n in ranges]},
             'board': self.board.describe(),
             'display': self._display(),
