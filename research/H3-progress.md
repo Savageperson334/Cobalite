@@ -384,7 +384,7 @@ Instruction limits are enforced at instruction boundaries by the emulator rather
 
 ## Not implemented
 
-PA1's source, the content of audio samples, MIDI input, panel controls, I2C devices other than the assumed codec and EEPROM, QSPI serial-memory devices, audio sample content (the codec's ADC delivers silence), CPU cycle timing (instruction counts are not cycles), fault handlers, and anything that writes flash.
+PA1's source on the slaves, the content of audio samples, MIDI input, panel LEDs (panel controls exist as labelled experiment inputs, `emulator/panel_controls.py`), I2C devices other than the assumed codec and EEPROM, QSPI serial-memory devices, audio sample content (the codec's ADC delivers silence), CPU cycle timing (instruction counts are not cycles), fault handlers, and anything that writes flash.
 
 **Timing caveat found on the way.** The panel raises the OLED data/command line right after writing its third command byte to SPI_TDR, without waiting for TXEMPTY. Whether those bytes reach the display as commands depends on real CPU speed (flash wait states), which instruction-count time cannot resolve. The SPI log keeps both the latches at TDR write time (used by the decoder; it reproduces the known screens) and at frame end, and counts the frames where they differ (`latch_race_frames`).
 
@@ -392,8 +392,12 @@ PA1's source, the content of audio samples, MIDI input, panel controls, I2C devi
 
 1. **Compare with real hardware.** Record the same patch and note from a real Cobalt8M and compare pitch, envelope and spectrum with the emulator's capture. Sweep notes to check tuning.
 2. **Find PA1's source** on the slaves (a timestamped input; the master does not drive it).
-3. **Panel inputs (H3.4)**: map the GPIO pins and ADC channels the panel main loop reads to physical controls; `board.pins_assumed` lists every pin read.
+3. **Panel inputs (H3.4)**: done as an experiment, see `research/H3-panel-controls.md` (26 encoders, 22 buttons, pedal switch, three analogue inputs, each with its pins and what the firmware sends and shows). Open: LEDs, the master-to-panel stream, the twelve buttons that show nothing on a short press, and matching records to the printed legends.
 4. **Speed** (done, see below): the per-instruction hook now runs in C.
+
+## Update path
+
+`research/update-protocol.md`: what the vendor updater sends and expects, from a static read of the MODALapp installer (`tools/modalapp_static.py`). The transport checks are understood and a patched file passes them by construction; what the bootloader means by "Bad firmware" and "Incorrect sub model" is not known.
 
 ## Native instruction hook
 
