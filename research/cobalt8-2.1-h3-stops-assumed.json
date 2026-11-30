@@ -1,7 +1,7 @@
 {
   "format": "cobalite-h3-stops-v1",
   "mode": "h3",
-  "instruction_limit": 20000000,
+  "instruction_limit": 40000000,
   "board": "assumed",
   "signature_fixture": "erased (all 0xFF; no product identity)",
   "backend": "unicorn 2.1.4",
@@ -9,8 +9,8 @@
   "roles": {
     "panel": {
       "image_sha256": "2bf96abfc7114188416900ede3102a58eae56385d034258c68919a68040bce7a",
-      "instructions_completed": 20000000,
-      "stop_pc": "0x4372a6",
+      "instructions_completed": 40000000,
+      "stop_pc": "0x412632",
       "reason": "instruction limit",
       "models": [
         "SCS",
@@ -27,6 +27,7 @@
         "AFEC1",
         "PWM",
         "SPI",
+        "UDP",
         "TC0",
         "TC1",
         "TC2",
@@ -37,7 +38,7 @@
     },
     "master": {
       "image_sha256": "916b66a848e74231465d85e16077d330ef28dc26decfa1f68a8be8ebaa88115f",
-      "instructions_completed": 20000001,
+      "instructions_completed": 40000001,
       "stop_pc": "0x443be0",
       "reason": "instruction limit",
       "models": [
@@ -80,8 +81,8 @@
     },
     "slave A": {
       "image_sha256": "cebc71da42281624cdaeab2efb7a2eb1e05ca4f6349b48a0da8582ac5676b915",
-      "instructions_completed": 20000000,
-      "stop_pc": "0x44572a",
+      "instructions_completed": 40000000,
+      "stop_pc": "0x44572c",
       "reason": "instruction limit",
       "models": [
         "SCS",
@@ -123,8 +124,8 @@
     },
     "slave B": {
       "image_sha256": "cebc71da42281624cdaeab2efb7a2eb1e05ca4f6349b48a0da8582ac5676b915",
-      "instructions_completed": 20000000,
-      "stop_pc": "0x44572a",
+      "instructions_completed": 40000000,
+      "stop_pc": "0x44572c",
       "reason": "instruction limit",
       "models": [
         "SCS",

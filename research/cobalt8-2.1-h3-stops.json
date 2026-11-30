@@ -1,7 +1,7 @@
 {
   "format": "cobalite-h3-stops-v1",
   "mode": "h3",
-  "instruction_limit": 20000000,
+  "instruction_limit": 40000000,
   "board": "strict",
   "signature_fixture": "erased (all 0xFF; no product identity)",
   "backend": "unicorn 2.1.4",
@@ -37,7 +37,7 @@
     },
     "master": {
       "image_sha256": "916b66a848e74231465d85e16077d330ef28dc26decfa1f68a8be8ebaa88115f",
-      "instructions_completed": 17754007,
+      "instructions_completed": 32585331,
       "stop_pc": "0x428a26",
       "reason": "PIOA PIO_PDSR read: level of undriven pins depends on unmodelled board wiring (PA0, PA1, PA2, PA3, PA5, PA6, PA7, PA8 ...)",
       "models": [
@@ -79,7 +79,7 @@
     },
     "slave": {
       "image_sha256": "cebc71da42281624cdaeab2efb7a2eb1e05ca4f6349b48a0da8582ac5676b915",
-      "instructions_completed": 15222209,
+      "instructions_completed": 30050562,
       "stop_pc": "0x445636",
       "reason": "PIOC PIO_PDSR read: level of undriven pins depends on unmodelled board wiring (PC0, PC1, PC2, PC3, PC4, PC5, PC6, PC7 ...)",
       "models": [

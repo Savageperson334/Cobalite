@@ -120,7 +120,8 @@ class Machine:
                 self.bus.attach(SDRAMWindow(self, self.sdramc))
                 self.models += [self.matrix, self.sdramc]
                 windows.append((0x70000000, 0x01000000))
-                self.models.append(self.bus.attach(BootMemory(self, image.data)))
+                self.boot = self.bus.attach(BootMemory(self, image.data))
+                self.models.append(self.boot)
                 windows.append((0x00000000, 0x00400000))
                 if 'FLASH_DATA_BLANK' in self.board.links:
                     start = 0x410000 + ((len(image.data) + 0xFFF) & ~0xFFF)     # first 4 KiB page after the image
@@ -130,8 +131,9 @@ class Machine:
                     windows.append((start, self.flash_data.SIZE))
             self.models.extend(self.uarts.values())
         self.cpu = UnicornCPU(image, self.bus, windows, fill)
-        if image.role in ('master', 'slave'):
-            self.cpu.delay_loops.add(0x20400000)          # the firmware's RAM busy-wait (verified on each use)
+        # ASF's calibrated busy-wait (see cpu.py): 5.932 cycles per iteration on the SAM E70 roles, 14 on the SAM4E.
+        self.cpu.delay_in_ram = True
+        self.cpu.delay_cycles = 14.0 if image.role == 'panel' else 5.932
         self.exceptions = None
         if mode == 'h3':
             self.exceptions = ExceptionModel(self, image.memory.prio_bits)
@@ -198,7 +200,8 @@ class Machine:
             'backend': f'unicorn {unicorn.__version__} ({img.memory.cpu_model})',
             'mode': self.mode,
             'instruction_limit': limit,
-            'instructions_completed': cpu.completed,
+            'instructions_completed': cpu.completed,       # virtual CPU cycles: instructions + delay calibration
+            'delay_calibration_cycles': cpu.delay_extra, 'delay_instructions_skipped': cpu.delay_skipped,
             'stop_pc': f'{result["stop_pc"]:#x}',
             'reason': result['reason'],
             'registers': {k: f'{v:#010x}' for k, v in regs.items()},

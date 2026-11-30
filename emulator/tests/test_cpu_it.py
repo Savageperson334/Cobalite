@@ -108,10 +108,12 @@ class ConditionalStoreLoopTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_UNICORN, 'Unicorn 2 not installed')
 class DelayLoopTests(unittest.TestCase):
-    def run_delay(self, accelerate, n=1000, event_at=1500):
+    N = 1000
+
+    def run_delay(self, mode, event_at=1500, cycles=3.0):
         with tempfile.TemporaryDirectory() as tmp:
             a = Asm(BASE + 0x100)
-            a.ldr_const(0, n)
+            a.ldr_const(0, self.N)
             a.label('loop')
             a.raw(0xF3BF); a.raw(0x8F5F)            # dmb sy
             a.raw(0x3801)                           # subs r0, #1
@@ -120,20 +122,42 @@ class DelayLoopTests(unittest.TestCase):
             a.label('x'); a.b('x')
             path, manifest, _ = build('slave', a, pathlib.Path(tmp), code_offset=0x100)
             m = Machine(load(path, manifest), 'h3', slave_instance='A')
-            if accelerate:
+            m.cpu.delay_in_ram = False
+            m.cpu.delay_loops.clear()
+            m.cpu.delay_cycles = cycles
+            if mode == 'fast':
                 m.cpu.delay_loops.add(a.labels['loop'])
-            else:
-                m.cpu.delay_loops.clear()
             from unicorn.arm_const import UC_ARM_REG_R0
             fired = []
             m.cpu.at(event_at, lambda: fired.append((m.cpu.count, m.cpu.uc.reg_read(UC_ARM_REG_R0))))
-            m.run(5000)
-            return m.cpu.count, fired, m.cpu.uc.reg_read(UC_ARM_REG_R0), m.cpu.uc.reg_read(UC_ARM_REG_R2), m.cpu.delay_skipped
+            m.run(8000)
+            return m.cpu.count, fired, m.cpu.uc.reg_read(UC_ARM_REG_R0), m.cpu.uc.reg_read(UC_ARM_REG_R2), m.cpu
 
-    def test_fast_forward_is_exact(self):
-        plain = self.run_delay(False)
-        fast = self.run_delay(True)
+    def test_fast_forward_is_exact_at_three_cycles(self):
+        plain = self.run_delay('plain')
+        fast = self.run_delay('fast')
         self.assertEqual(plain[:4], fast[:4])
         self.assertEqual(plain[3], 7)
-        self.assertGreater(fast[4], 2000)
-        self.assertEqual(plain[4], 0)
+        self.assertGreater(fast[4].delay_skipped, 2000)
+        self.assertEqual(fast[4].delay_extra, 0)
+
+    def test_calibrated_iteration_cost(self):
+        """ASF calibrates one iteration at 5.932 cycles: N iterations take N x 5.932 cycles of virtual time."""
+        count, fired, r0, r2, cpu = self.run_delay('fast', event_at=1500, cycles=5.932)
+        self.assertEqual(r2, 7, 'loop finished')
+        self.assertAlmostEqual(cpu.delay_extra, self.N * 2.932, delta=1)
+        t, left = fired[0]
+        self.assertLess(abs(t - 1500), 7, 'the event still fires on time')
+        self.assertAlmostEqual(self.N - left, (t - 2) / 5.932, delta=2, msg='iterations done by then')
+
+    def test_machines_use_asf_calibration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = Asm(BASE + 0x100)
+            a.label('x'); a.b('x')
+            for role, cycles in (('panel', 14.0), ('master', 5.932), ('slave', 5.932)):
+                d = pathlib.Path(tmp) / role
+                d.mkdir()
+                path, manifest, _ = build(role, a, d, code_offset=0x100)
+                m = Machine(load(path, manifest), 'h3')
+                self.assertEqual(m.cpu.delay_cycles, cycles)
+                self.assertTrue(m.cpu.delay_in_ram)

@@ -283,9 +283,12 @@ class StockImageTests(unittest.TestCase):
     def test_linked_system_delivers_panel_handshake_to_master(self):
         from emulator.system import System
         s = System(STOCK, signature=Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'))
-        s.run(75)        # timed SPI transfers delay the panel's display start-up; the handshake leaves at ~71 ms
-        self.assertIsNone(s.stopped)
         panel_link = s.links[0]
+        sent_bytes = lambda: sum(len(data) for _, src, data in panel_link.log if src == 'panel')
+        while s.time_us < 600_000 and sent_bytes() < 18 and s.stopped is None:
+            s.run(25)    # the panel's display start-up uses calibrated delays; its SysEx leaves at about 310 ms
+        s.run(1)
+        self.assertIsNone(s.stopped)
         # Three COBS-framed USB-MIDI packets carrying the SysEx F0 00 21 07 19 7B 02 F7 (Modal 00 21 07, Cobalt 0x19).
         sent = b''.join(data for _, src, data in panel_link.log if src == 'panel')
         self.assertEqual(sent, bytes.fromhex('0304f0022100050407197b00040602f70100'))
@@ -299,7 +302,7 @@ class StockImageTests(unittest.TestCase):
         loads 0xFFF1; the master's next timed-out 0x5555 (201 ms later) clocks it out."""
         from emulator.system import System
         s = System(STOCK, signature=Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'))
-        while s.time_us < 700_000 and not all(len(l.log) >= 2 for l in s.spi_links):
+        while s.time_us < 2_000_000 and not all(len(l.log) >= 2 for l in s.spi_links):
             s.run(20)                    # the second frame comes one 201 ms timeout after the first
         for link in s.spi_links:
             self.assertEqual([(a, b) for _, a, b in link.log], [(0x5555, 0x0000), (0x5555, 0xFFF1)], link.name)
@@ -333,12 +336,12 @@ class StockImageTests(unittest.TestCase):
         cases = [(ERASED_SIGNATURE, 551, '714d984302a1be01', b'')]     # "ERROR: Incorrect Firmware ..."
         if os.environ.get('COBALITE_STOCK_TESTS') == 'full':           # start-up splash "COBALT8M v2.1" + progress bar
             cases.append((Fixture.load(ROOT / 'research' / 'fixtures' / 'synthetic-cobalt8m-signature.json'), 670,
-                          '073052953aef7643', bytes.fromhex('0304f0022100050407197b00040602f70100')))
+                          '467ed10ae825ac35', bytes.fromhex('0304f0022100050407197b00040602f70100')))
         panel = load_folder(STOCK)['panel']
         for sig, lit, digest, uart1 in cases:
             with self.subTest(signature=sig.label):
                 m = Machine(panel, 'h3', sig, board='assumed')
-                m.run(12_000_000)
+                m.run(60_000_000)                              # includes the display start-up delays (calibrated)
                 frames = OLED().feed(m.spi.tx).distinct_frames()
                 px = frames[-1][1]
                 self.assertEqual(sum(map(sum, px)), lit)

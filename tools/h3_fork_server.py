@@ -2,7 +2,8 @@
 """Boot the four-processor system once, then run probe scripts in forked copies of it.
 
 A full boot to "WholeSynthIsReady" costs about 18 minutes on the host. This server does it once (assumed
-board, synthetic Cobalt8M signature, master EEPROM/flash state from --nvm), then waits. For each probe file
+board, synthetic Cobalt8M signature, master EEPROM/flash state from --nvm; `--nvm ''` starts blank, i.e. the
+first-boot factory init; `--until TEXT` stops at another point of the master console), then waits. For each probe file
 dropped into the request folder as `req-<name>.py` it forks: the child is a copy-on-write snapshot of the whole
 emulator (Python models and Unicorn's native memory alike), runs the probe with `s` bound to the System, and
 writes everything the probe prints to `out-<name>.txt`. Probes cannot affect each other or the server.
@@ -34,6 +35,7 @@ def main(argv=None):
     ap.add_argument('--stock', default=str(ROOT / 'stock'))
     ap.add_argument('--nvm', default=str(ROOT / 'cobalt_work' / 'nvm-factory'))
     ap.add_argument('--dir', default='/tmp/cobalite-probes')
+    ap.add_argument('--until', default='WholeSynthIsReady', help='boot until the master console contains this text')
     ap.add_argument('--settle-ms', type=float, default=150)
     a = ap.parse_args(argv)
     d = pathlib.Path(a.dir)
@@ -42,7 +44,7 @@ def main(argv=None):
     if a.nvm and (pathlib.Path(a.nvm) / 'nvm.json').is_file():
         s.load_nvm(a.nvm)
     console = lambda: bytes(s.m['master'].uarts['USART0'].tx).decode('latin-1')
-    while 'WholeSynthIsReady' not in console() and s.stopped is None:
+    while a.until not in console() and s.stopped is None:
         s.run(25)
         print(f'{s.time_us / 1000:.0f} ms', flush=True)
     s.run(a.settle_ms)

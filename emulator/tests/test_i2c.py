@@ -172,3 +172,16 @@ class FlashDataTests(unittest.TestCase):
         m = Machine(load(self.path, self.manifest), 'h3')
         with self.assertRaises(Exception):
             m.bus.write(0x400E0C04, 4, 0x5A << 24 | 1248 << 8 | 0x01)
+
+    def test_bootloader_reads_stop_unless_an_experiment_supplies_bytes(self):
+        for board in ('strict', 'assumed'):
+            m = Machine(load(self.path, self.manifest), 'h3', board=board)
+            with self.assertRaises(Exception):
+                m.bus.read(0xC8, 2)                               # the absent bootloader's vector table
+            self.assertIsNone(m.boot.experiment_bytes, 'no board profile supplies bootloader bytes')
+        m.boot.experiment_bytes = bytes(range(256))               # labelled experiment only
+        self.assertEqual(m.bus.read(0xC8, 2), 0xC9C8)
+        self.assertEqual(m.boot.experiment_reads, 1)
+        self.assertEqual(m.boot.describe()['SYNTHETIC_bootloader_reads'], 1)
+        with self.assertRaises(Exception):
+            m.bus.read(0x200, 2)                                  # beyond the supplied bytes: still unknown

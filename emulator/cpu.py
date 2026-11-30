@@ -81,14 +81,25 @@ class UnicornCPU:
         self.stop = None              # (kind, value) requested by a hook
         self.stop_requested_at = None  # address of the instruction at which the code hook asked to stop
         self.deferred_stops = 0       # stops Unicorn deferred past an IT block (see _code)
-        # Exact fast-forward of the firmware's busy-wait routine `dmb sy; subs r0, #1; bne .-6` (3 instructions
-        # per iteration; master/slave RAM function 0x20400000). Whole iterations are skipped at its loop head,
-        # never past the next scheduled event or the limit, and the instruction count advances by 3 per
-        # skipped iteration, so virtual time, interrupts and the final state are the same as executing it.
-        # The only difference: flags at a boundary inside the loop are those before the skip (the next
-        # `subs` recomputes them; nothing reads them in between).
+        # The firmware's busy-wait routine (ASF portable_delay_cycles, a RAM function in all three images):
+        # `dmb sy; subs r0, #1; bne .-6`. Two things happen at its loop head:
+        #  * Time. ASF calibrates one iteration as `delay_cycles` CPU cycles, not as 3 instructions: the images
+        #    call it with ASF's own constants (master: 0x4D2B25 = delay_ms(100) = ceil(100 ms x 300 MHz / 5932),
+        #    0x7B784 = 10 ms, 0x3DBC2 = 5 ms, 0x18B1B = 2 ms; panel: 0x82CA25 = delay_ms(1000) = ceil(1000 ms x
+        #    120 MHz / 14000)). Each iteration therefore advances virtual time by delay_cycles (5.932 on the
+        #    Cortex-M7 roles, 14 on the panel), so delay_ms(N) lasts N ms. With delay_cycles = 3 time is the
+        #    plain instruction count.
+        #  * Speed. Whole iterations are skipped, never past the next scheduled event or the limit; the state
+        #    afterwards is what executing them would give (flags are recomputed by the next `subs`).
+        # The loop is recognised by its bytes at explicitly listed addresses, or anywhere in SRAM when
+        # delay_in_ram is set (the routine is copied to RAM by each image's start-up code).
         self.delay_loops = set()
-        self.delay_skipped = 0
+        self.delay_in_ram = False
+        self.delay_cycles = 3.0
+        self.delay_skipped = 0        # instructions not executed thanks to skipping
+        self.delay_extra = 0          # cycles charged beyond 3 per iteration (calibration)
+        self._delay_frac = 0.0
+        self._delay_seen = None
         self._last_hooked = None
         self.events = []              # heap of (time, seq, callback)
         self._seq = 0
@@ -145,7 +156,7 @@ class UnicornCPU:
             self.trace.append(address)
             uc.emu_stop()
             return
-        if address in self.delay_loops:
+        if address >= self.sram_base and self.delay_in_ram or address in self.delay_loops:
             self._skip_delay(uc, address)
         if self.halt_at is not None and self.count >= self.halt_at:
             self.pc = self.bus.pc = address
@@ -164,15 +175,21 @@ class UnicornCPU:
         if bytes(uc.mem_read(address, 8)) != self.DELAY_LOOP:
             return
         n = uc.reg_read(arm_const.UC_ARM_REG_R0)
-        if n < 2:
-            return
-        room = n - 1
+        if n < 1 or self._delay_seen == (address, n):
+            return                          # n == 0 wraps to 2^32 iterations; or this iteration is already charged
+        c = self.delay_cycles
+        room = n - 1                        # iterations after the one about to execute
         if self.halt_at is not None:
-            room = min(room, (self.halt_at - self.count - 1) // 3)
-        if room > 0:
+            room = max(0, min(room, int((self.halt_at - self.count - 1 - c) // c)))
+        self._delay_frac += (c - 3) + room * c
+        whole = int(self._delay_frac)
+        self._delay_frac -= whole
+        if room:
             uc.reg_write(arm_const.UC_ARM_REG_R0, n - room)
-            self.count += 3 * room
-            self.delay_skipped += 3 * room
+        self.count += whole
+        self.delay_skipped += 3 * room
+        self.delay_extra += whole - 3 * room
+        self._delay_seen = (address, n - room)
 
     def _resume_point(self):
         """After a requested stop, continue from where Unicorn actually stopped. If that is not the instruction

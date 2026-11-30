@@ -167,6 +167,13 @@ class BootMemory(Peripheral):
     Limits: whether TCM is enabled (GPNVM bits 7-8, which would put ITCM at 0x00000000) is not known; no EEFC
     GPNVM command has been observed, which is consistent with the default (TCM off). Reads below 0x10000 are the
     absent bootloader and trap; reads at 0x10000 and above mirror the application image.
+
+    The stock master does read the bootloader: its note-on code for voice modes other than poly indexes a
+    velocity table through a pointer (0x2043B924) that nothing in the image ever writes, so it reads the
+    16-bit word at address 2 x velocity, inside the bootloader's vector table. On the chip that is harmless
+    and returns bootloader bytes; here they are unknown, so the read stops the run. For labelled experiments
+    only, `experiment_bytes` can supply stand-in bytes for the start of the bootloader; every read served
+    from them is counted in `experiment_reads` and reported. No board profile sets it.
     """
     NAME = 'boot memory'
     BASE = 0x00000000
@@ -177,9 +184,14 @@ class BootMemory(Peripheral):
         super().__init__(machine)
         self.image = image
         self.latch_writes = []
+        self.experiment_bytes = None      # SYNTHETIC stand-in for the first bootloader bytes (experiments only)
+        self.experiment_reads = 0
 
     def read(self, offset, size):
         off = offset - 0x10000
+        if self.experiment_bytes is not None and offset + size <= len(self.experiment_bytes):
+            self.experiment_reads += 1
+            return int.from_bytes(self.experiment_bytes[offset:offset + size], 'little')
         if off < 0 or off + size > len(self.image):
             raise Trap(f'read of boot memory {offset:#010x} outside the application mirror', self.machine.bus.pc)
         return int.from_bytes(self.image[off:off + size], 'little')
@@ -191,6 +203,9 @@ class BootMemory(Peripheral):
     def describe(self):
         d = super().describe()
         d['latch_buffer_writes'] = [f'{o:#x}={v:#x}' for o, _, v in self.latch_writes[:16]]
+        if self.experiment_bytes is not None:
+            d['SYNTHETIC_bootloader_bytes'] = len(self.experiment_bytes)
+            d['SYNTHETIC_bootloader_reads'] = self.experiment_reads
         return d
 
 
